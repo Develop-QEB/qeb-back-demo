@@ -1,0 +1,59 @@
+# Dependencies
+node_modules/
+package-lock.json
+
+# Environment variables
+.env
+.env.local
+.env.*
+!.env.example
+
+# Build output
+dist/
+build/
+
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Prisma
+prisma/dev.db
+prisma/dev.db-journal
+
+# Testing
+coverage/
+uploads/
+upload_inventario.js
+
+# Scripts locales con credenciales de prod hardcoded (no subir)
+scripts/add_grupo_masivo_id.cjs
+scripts/fix_apartado_prod.cjs
+scripts/inspect_prod.cjs
+
+# Scripts locales de debug/seed/prueba (no versionar)
+scripts/_*
+scripts/grupo_masivo.cjs
+
+# Backups y snapshots (no versionar)
+snapshots/
+backup_*.json
+audit_*.xlsx
+reemplazos_*.xlsx
+impersonate_*.js
+_*.js
+
+# Claude local config
+.claude/
