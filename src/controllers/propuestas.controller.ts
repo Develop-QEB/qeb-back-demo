@@ -8,19 +8,41 @@ import {
   verificarCarasRechazadas,
   crearTareasAutorizacion,
   reconciliarCierreTareasAutorizacion,
-  conservarAprobacionSiIncrementa
+  conservarAprobacionSiIncrementa,
+  getSapDatabaseDePropuesta
 } from '../services/autorizacion.service';
-import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, validarFechaEnPeriodoCara, resolverCalendarioReserva } from '../services/circuitos.service';
-import { getEspaciosBloqueados, createReservaConLock, venderReservasPropuestaConGuardian, VentaConflictoError, DesplazadaInfo, notificarReservasDesplazadas } from '../services/inventario-bloqueo.service';
+import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, validarFechaEnPeriodoCara, resolverCalendarioReserva, anclarPeriodoCatorcena } from '../services/circuitos.service';
+import { getEspaciosBloqueados, createReservaConLock, venderReservasPropuestaConGuardian, VentaConflictoError, DesplazadaInfo, notificarReservasDesplazadas, ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL, esInventarioNoUtilizable, bloquearCircuitoPropuesta, desbloquearCircuitoPropuesta } from '../services/inventario-bloqueo.service';
+import { evaluarCompletadoSeguro, evaluarCompletadoPorReservasSeguro } from '../services/circuito-completado.service';
+import { registrarPaseVentasSeguro } from '../services/pase-ventas.service';
+import { getInventarioPropuestaConVersion } from '../services/inventario-propuesta.service';
+import { listarCapasPropuesta } from '../services/capas-mapa.service';
 import { isCircuitoDigital } from '../lib/circuitos';
-import { bonifCaraOverride } from '../utils/bonifCara';
+import { bonifCaraOverride, rtCarasInvariante, esArticuloServicioCF } from '../utils/bonifCara';
 import { emitToPropuesta, emitToAll, emitToPropuestas, emitToDashboard, SOCKET_EVENTS } from '../config/socket';
-import { hasFullVisibility, hasTeamVisibility, getTeamMemberIds, getVisiblePropuestaIds, esAsesorComercial } from '../utils/permissions';
+import { hasFullVisibility, hasTeamVisibility, getTeamMemberIds, getVisiblePropuestaIds, esAsesorComercial, bloqueoAjusteComercialPropuesta, esTrafico, cambiosTarifaCostoProhibidos, mensajeBloqueoTrafico, logIntentoTrafico } from '../utils/permissions';
 import { uploadBufferToSpaces } from '../config/spaces';
 import { correoPermitido } from '../utils/correoPrefs';
 import nodemailer from 'nodemailer';
 import { cache, CACHE_KEYS, CACHE_TTL } from '../utils/cache';
 import { logHistorial } from '../utils/historial';
+import { catorcenaLabel } from '../utils/catorcena';
+import { normalizaHoraHHMM } from '../utils/dateHelper';
+import {
+  parseAutorizacionFiltro,
+  parseStatusLista,
+  sqlStatusOAutorizacion,
+  parseEstatusValorLista, sqlDetallesDespuesEn,
+  periodoDesdeFiltro,
+  sqlExisteCaraConAutorizacion,
+  sqlPropuestasConCambioAutorizacion,
+  resumenAutorizacionPorPropuesta,
+  cambiosAutorizacionPorPropuesta,
+  cambiosEstatusPorRef,
+  unirCambios,
+  type CambiosFechas,
+} from '../utils/autorizacionFiltro';
+import { recalcularPresupuestoSolicitud, recalcularPresupuestoMultiple } from '../services/solicitud-presupuesto.service';
 
 // transporter
 const transporter = nodemailer.createTransport({
@@ -430,8 +452,9 @@ async function propuestaTieneCircuitosIncompletos(client: any, propuestaId: numb
   const esMensual = cot?.tipo_periodo === 'mensual';
   return caras.some((cara: any) => {
     const articulo = (cara.articulo || '').toUpperCase();
-    // IM (impresión) y ES/ESP (ejec. especial) no requieren inventario → nunca incompletos.
-    if (articulo.startsWith('IM') || articulo.startsWith('ESP') || articulo.startsWith('ES-')) return false;
+    // IM (impresión), ES/ESP (ejec. especial) y CF-#### (servicio/mantenimiento)
+    // no requieren inventario → nunca incompletos.
+    if (articulo.startsWith('IM') || articulo.startsWith('ESP') || articulo.startsWith('ES-') || esArticuloServicioCF(articulo)) return false;
     const caraReservas = reservas.filter(r => r.solicitud_cara_id === cara.id);
     const bonificacionReservado = caraReservas.filter(r => r.estatus === 'Bonificado' || r.estatus === 'Vendido bonificado').length;
     const isBonifSplit = articulo.startsWith('BF') || articulo.startsWith('CF') || articulo.startsWith('CT');
@@ -454,7 +477,10 @@ export class PropuestasController {
   async getAll(req: AuthRequest, res: Response): Promise<void> {
     try {
       const page = parseInt(req.query.page as string) || 1;
-      const limit = Math.min(parseInt(req.query.limit as string) || 20, 200);
+      // Tope 5000: el front pide todo el universo (~1.7k propuestas) cuando hay
+      // agrupación, filtros avanzados o el filtro Incompleta/Completa, que se
+      // evalúan en cliente (mismo patrón que campañas).
+      const limit = Math.min(parseInt(req.query.limit as string) || 20, 5000);
       const status = req.query.status as string;
       const search = req.query.search as string;
       const soloAtendidas = req.query.soloAtendidas === 'true';
@@ -473,11 +499,19 @@ export class PropuestasController {
       const creacionDesde = (modoHistorial === 'creacion' ? fechaDesde : '') || (req.query.creacionDesde as string);
       const creacionHasta = (modoHistorial === 'creacion' ? fechaHasta : '') || (req.query.creacionHasta as string);
       const excludeRechazadas = req.query.excludeRechazadas === 'true';
+      // Filtro por autorización de circuitos (`autorizacion=pend_dg,...`),
+      // estatus de autorización en el filtro de historial (`estatusValor=auth:x`)
+      // y fechas de último cambio por fila (`includeCambios=true`, para el orden
+      // "Último cambio"). Ver utils/autorizacionFiltro.
+      const autorizacionKeys = parseAutorizacionFiltro(req.query.autorizacion);
+      const estatusValorLista = parseEstatusValorLista(estatusValor);
+      const includeCambios = req.query.includeCambios === 'true';
 
       // Caché: misma combinación usuario+filtros devuelve resultado cacheado (30s)
       const cacheKey = CACHE_KEYS.PROPUESTAS_LIST(JSON.stringify({
         u: req.user?.userId, page, limit, status, search, soloAtendidas, tipoPeriodo, yearInicio, yearFin, catorcenaInicio, catorcenaFin,
-        cambioEstatusDesde, cambioEstatusHasta, creacionDesde, creacionHasta, estatusValor, excludeRechazadas
+        cambioEstatusDesde, cambioEstatusHasta, creacionDesde, creacionHasta, estatusValor, excludeRechazadas,
+        autorizacion: autorizacionKeys, includeCambios,
       }));
       const cached = cache.get<any>(cacheKey);
       if (cached) {
@@ -498,15 +532,16 @@ export class PropuestasController {
       // Filtro por default: ocultar 'Rechazada'. Si el usuario pide otro status
       // específico se respeta. Si pide Rechazada con excludeRechazadas=true,
       // gana excludeRechazadas (siempre se ocultan).
+      // `status` es multiselect (CSV). Si además viene `autorizacion`, el IN se
+      // combina en OR con el EXISTS de circuitos más abajo (misma lista en la UI).
+      const statusLista = parseStatusLista(status).filter(s => !excludeRechazadas || s !== 'Rechazada');
+      const statusEnOr = autorizacionKeys.length > 0;
+      if (statusLista.length > 0 && !statusEnOr) {
+        whereConditions += ` AND pr.status IN (${statusLista.map(() => '?').join(',')})`;
+        params.push(...statusLista);
+      }
       if (excludeRechazadas) {
-        if (status && status !== 'Rechazada') {
-          whereConditions += ` AND pr.status = ?`;
-          params.push(status);
-        }
         whereConditions += ` AND pr.status <> 'Rechazada'`;
-      } else if (status) {
-        whereConditions += ` AND pr.status = ?`;
-        params.push(status);
       }
 
       if (tipoPeriodo && tipoPeriodo !== 'todas') {
@@ -556,13 +591,26 @@ export class PropuestasController {
       // EXISTS contra historial con tipo='Propuesta'. fecha hasta = fin de dia.
       const endOfDayStr = (s: string): string => `${s} 23:59:59`;
       if (cambioEstatusDesde || cambioEstatusHasta) {
-        let sub = `EXISTS (SELECT 1 FROM historial h_ce WHERE h_ce.ref_id = pr.id AND h_ce.tipo = 'Propuesta' AND h_ce.accion = 'Cambio de estado'`;
-        if (cambioEstatusDesde) { sub += ` AND h_ce.fecha_hora >= ?`; params.push(new Date(cambioEstatusDesde)); }
-        if (cambioEstatusHasta) { sub += ` AND h_ce.fecha_hora <= ?`; params.push(endOfDayStr(cambioEstatusHasta)); }
-        // Filtro por estatus especifico via JSON detalles del cambio.
-        if (estatusValor) { sub += ` AND h_ce.detalles LIKE ?`; params.push(`%"despues":"${estatusValor}"%`); }
-        sub += `)`;
-        whereConditions += ` AND ${sub}`;
+        // "Cambió a ..." es multiselect: OR entre estatus de la entidad (EXISTS
+        // sobre "Cambio de estado") y estatus de autorización de circuitos
+        // (historial de autorización de la propuesta; ver utils/autorizacionFiltro).
+        // Sin selección, cualquier cambio de estado en el rango.
+        const ors: string[] = [];
+        if (estatusValorLista.estatus.length > 0 || estatusValorLista.auth.length === 0) {
+          let sub = `EXISTS (SELECT 1 FROM historial h_ce WHERE h_ce.ref_id = pr.id AND h_ce.tipo = 'Propuesta' AND h_ce.accion = 'Cambio de estado'`;
+          if (cambioEstatusDesde) { sub += ` AND h_ce.fecha_hora >= ?`; params.push(new Date(cambioEstatusDesde)); }
+          if (cambioEstatusHasta) { sub += ` AND h_ce.fecha_hora <= ?`; params.push(endOfDayStr(cambioEstatusHasta)); }
+          const d = sqlDetallesDespuesEn('h_ce.detalles', estatusValorLista.estatus);
+          if (d.sql) { sub += ` AND ${d.sql}`; params.push(...d.params); }
+          sub += `)`;
+          ors.push(sub);
+        }
+        if (estatusValorLista.auth.length > 0) {
+          const sub = sqlPropuestasConCambioAutorizacion(estatusValorLista.auth, cambioEstatusDesde, cambioEstatusHasta);
+          ors.push(`pr.id IN (${sub.sql})`);
+          params.push(...sub.params);
+        }
+        whereConditions += ` AND ${ors.length === 1 ? ors[0] : `(${ors.join(' OR ')})`}`;
       }
       if (creacionDesde || creacionHasta) {
         let sub = `EXISTS (SELECT 1 FROM historial h_cr WHERE h_cr.ref_id = pr.id AND h_cr.tipo = 'Propuesta' AND h_cr.accion IN ('Creación','Creacion','Inicio')`;
@@ -618,6 +666,19 @@ export class PropuestasController {
       } else if (yearInicio) {
         whereConditions += ` AND cm.fecha_inicio <= ? AND cm.fecha_fin >= ?`;
         params.push(new Date(`${yearInicio}-12-31`), new Date(`${yearInicio}-01-01`));
+      }
+
+      // Filtro por autorización de circuitos: entra la propuesta con AL MENOS
+      // UN circuito en alguno de los estatus pedidos; con filtro de Periodo
+      // solo cuentan los circuitos que solapan ese rango.
+      const periodoAut = periodoDesdeFiltro(
+        filterFechaInicio && filterFechaFin ? { inicio: filterFechaInicio, fin: filterFechaFin } : null,
+        yearInicio, yearFin,
+      );
+      if (autorizacionKeys.length > 0) {
+        const ex = sqlStatusOAutorizacion('pr.status', statusLista, sqlExisteCaraConAutorizacion(autorizacionKeys, 'pr.id', periodoAut));
+        whereConditions += ` AND ${ex.sql}`;
+        params.push(...ex.params);
       }
 
       // Visibility filter: pre-computar IDs visibles (cacheado) en vez de FIND_IN_SET por fila
@@ -762,6 +823,43 @@ export class PropuestasController {
             p.inversion = fresh;
           }
         });
+
+        // Totales de completitud para el badge "Incompleta" del listado.
+        // MISMO criterio que campañas (inc_agg de campanas.controller): solo
+        // circuitos catorcenales (INNER JOIN catorcenas — mensual queda fuera)
+        // y mismas exclusiones IM/ESP/ES-/-QR/CF-#.
+        const completitudData = await prisma.$queryRawUnsafe<{ propuesta_id: string; caras_esperadas: bigint; reservas_validas: bigint }[]>(`
+          SELECT sc.idquote AS propuesta_id,
+                 COALESCE(SUM(sc.caras + sc.bonificacion), 0) AS caras_esperadas,
+                 COALESCE(SUM((SELECT COUNT(*) FROM reservas r
+                               WHERE r.solicitudCaras_id = sc.id AND r.deleted_at IS NULL)), 0) AS reservas_validas
+          FROM solicitudCaras sc
+          INNER JOIN catorcenas cat ON sc.inicio_periodo >= cat.fecha_inicio AND sc.fin_periodo <= cat.fecha_fin
+          WHERE sc.idquote IN (${placeholders})
+            AND COALESCE(sc.articulo, '') NOT LIKE 'IM-%' AND COALESCE(sc.articulo, '') NOT LIKE 'ESP%' AND COALESCE(sc.articulo, '') NOT LIKE 'ES-%' AND COALESCE(sc.articulo, '') NOT LIKE '%-QR' AND COALESCE(sc.articulo, '') NOT REGEXP '^CF-[0-9]'
+          GROUP BY sc.idquote
+        `, ...propuestaIds.map(id => String(id)));
+        const completitudMap = new Map(completitudData.map(r => [Number(r.propuesta_id), r]));
+        formattedPropuestas.forEach(p => {
+          const comp = completitudMap.get(p.id);
+          (p as any).caras_esperadas_total = comp ? Number(comp.caras_esperadas) : 0;
+          (p as any).reservas_validas_total = comp ? Number(comp.reservas_validas) : 0;
+        });
+
+        // Resumen de autorización por fila (circuitos por estatus, acotado al
+        // periodo filtrado) y, si se pide, fechas de último cambio por estatus
+        // de propuesta y de autorización para el orden "Último cambio".
+        const [resumenAutMap, cambiosAutMap, cambiosEstatusMap] = await Promise.all([
+          resumenAutorizacionPorPropuesta(propuestaIds, periodoAut),
+          includeCambios ? cambiosAutorizacionPorPropuesta(propuestaIds) : Promise.resolve(new Map<number, CambiosFechas>()),
+          includeCambios ? cambiosEstatusPorRef('Propuesta', propuestaIds) : Promise.resolve(new Map<number, CambiosFechas>()),
+        ]);
+        formattedPropuestas.forEach(p => {
+          (p as any).autorizacion_resumen = resumenAutMap.get(p.id) || null;
+          if (includeCambios) {
+            (p as any).cambios = unirCambios(cambiosEstatusMap.get(p.id), cambiosAutMap.get(p.id));
+          }
+        });
       }
 
       const response = {
@@ -785,6 +883,76 @@ export class PropuestasController {
         success: false,
         error: message,
       });
+    }
+  }
+
+  /**
+   * Desglose de completitud por catorcena para el badge "Incompleta" del
+   * listado de propuestas. MISMA query y criterio que incompleteness_detail
+   * del getById de campañas (solo circuitos catorcenales, exclusiones
+   * IM/ESP/ES-/-QR/CF-#), anclada directo al idquote = id de la propuesta.
+   */
+  async getCompletitud(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const propuestaId = parseInt(req.params.id, 10);
+      if (!Number.isFinite(propuestaId) || propuestaId <= 0) {
+        res.status(400).json({ success: false, error: 'Propuesta inválida' });
+        return;
+      }
+
+      const detailResult = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT
+          cat.numero_catorcena as catorcena,
+          cat.año as anio,
+          sc.articulo,
+          sc.ciudad,
+          (sc.caras + sc.bonificacion) as caras_esperadas,
+          (SELECT COUNT(*) FROM reservas r2
+           WHERE r2.solicitudCaras_id = sc.id AND r2.deleted_at IS NULL
+          ) as reservas_count
+        FROM solicitudCaras sc
+        INNER JOIN catorcenas cat ON sc.inicio_periodo >= cat.fecha_inicio AND sc.fin_periodo <= cat.fecha_fin
+        WHERE sc.idquote = ?
+          AND COALESCE(sc.articulo, '') NOT LIKE 'IM-%' AND COALESCE(sc.articulo, '') NOT LIKE 'ESP%' AND COALESCE(sc.articulo, '') NOT LIKE 'ES-%' AND COALESCE(sc.articulo, '') NOT LIKE '%-QR' AND COALESCE(sc.articulo, '') NOT REGEXP '^CF-[0-9]'
+        ORDER BY cat.año, cat.numero_catorcena, sc.articulo`,
+        String(propuestaId),
+      );
+
+      // Agrupar por catorcena — mismo post-procesamiento que campañas.
+      const byCat: Record<string, any> = {};
+      for (const r of detailResult) {
+        const key = `${r.anio}-${r.catorcena}`;
+        if (!byCat[key]) {
+          byCat[key] = {
+            catorcena: Number(r.catorcena),
+            anio: Number(r.anio),
+            caras_esperadas: 0,
+            reservas_count: 0,
+            grupos: [],
+          };
+        }
+        const esperadas = Number(r.caras_esperadas);
+        const reservadas = Number(r.reservas_count);
+        byCat[key].caras_esperadas += esperadas;
+        byCat[key].reservas_count += reservadas;
+        if (reservadas < esperadas) {
+          byCat[key].grupos.push({
+            articulo: r.articulo || 'SIN-ART',
+            ciudad: r.ciudad || '',
+            caras_esperadas: esperadas,
+            reservas_count: reservadas,
+            faltantes: esperadas - reservadas,
+          });
+        }
+      }
+      const detail = Object.values(byCat)
+        .map((c: any) => ({ ...c, completa: c.reservas_count >= c.caras_esperadas }))
+        .filter((c: any) => c.caras_esperadas > 0);
+
+      res.json({ success: true, data: detail });
+    } catch (error) {
+      console.error('Error en getCompletitud propuesta:', error);
+      res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'Error al obtener completitud' });
     }
   }
 
@@ -857,12 +1025,29 @@ export class PropuestasController {
           descuento: true,
           autorizacion_dg: true,
           autorizacion_dcm: true,
+          hora_inicio: true,
+          hora_fin: true,
         },
       });
 
+      // Jos 2026-10-26: etapa visual del filtro DG. Si la propuesta tiene
+      // una tarea 'Filtro Autorización DG' abierta (gerente comercial aun
+      // revisando), el front pinta un embudo ambar junto al "Pend. DG" para
+      // distinguirlo del rojo normal (que corresponde al director general).
+      // Al aprobar el filtro, la tarea pasa a 'Autorización DG' y el flag se
+      // apaga -> embudo desaparece.
+      const filtroDgAbierto = await prisma.tareas.count({
+        where: {
+          id_propuesta: String(id),
+          tipo: 'Filtro Autorización DG',
+          estatus: { in: ['Pendiente', 'En proceso', 'En Proceso'] },
+        },
+      });
+      const enFiltroDg = filtroDgAbierto > 0;
+
       res.json({
         success: true,
-        data: caras,
+        data: caras.map(c => ({ ...c, en_filtro_dg: enFiltroDg })),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Error al obtener caras de propuesta';
@@ -947,15 +1132,16 @@ export class PropuestasController {
             autorizacion_dcm: 'aprobado',
           },
         });
-        const bloquea = totalPend > 0 || totalCorr > 0 || (totalRech > 0 && totalAprob > 0);
+        // Cierre (Rechazada/Cancelada): SOLO bloquea con pendiente. Aprobado
+        // + rechazado + correccion se permiten en cualquier mezcla — feedback
+        // Jos 2026-09-11.
+        const bloquea = totalPend > 0;
         if (bloquea) {
           const partes: string[] = [];
           if (totalPend > 0) partes.push(`${totalPend} pendiente(s)`);
-          if (totalCorr > 0) partes.push(`${totalCorr} en correccion`);
-          if (totalRech > 0 && totalAprob > 0) partes.push(`${totalRech} rechazado(s) mezclado(s) con ${totalAprob} aprobado(s)`);
           res.status(400).json({
             success: false,
-            error: `No se puede cambiar a "${status}": hay circuitos que impiden el cierre — ${partes.join(', ')}. Resuelve los circuitos abiertos o mezclados antes de continuar.`,
+            error: `No se puede cambiar a "${status}": hay circuitos que impiden el cierre — ${partes.join(', ')}. Espera a que direccion resuelva los pendientes antes de continuar.`,
             autorizacion: {
               pendientesDg: autorizacion.pendientesDg.length,
               pendientesDcm: autorizacion.pendientesDcm.length,
@@ -1579,13 +1765,17 @@ export class PropuestasController {
       const creacionDesde = (modoHistorial === 'creacion' ? fechaDesde : '') || (req.query.creacionDesde as string);
       const creacionHasta = (modoHistorial === 'creacion' ? fechaHasta : '') || (req.query.creacionHasta as string);
       const excludeRechazadas = req.query.excludeRechazadas === 'true';
+      // Filtro por autorización de circuitos — mismo contrato que getAll.
+      const autorizacionKeys = parseAutorizacionFiltro(req.query.autorizacion);
+      const estatusValorLista = parseEstatusValorLista(estatusValor);
 
       const userId = req.user?.userId;
       const userRol = req.user?.rol || '';
 
       const cacheKey = CACHE_KEYS.PROPUESTAS_STATS(JSON.stringify({
         u: userId, status, search, tipoPeriodo, yearInicio, yearFin, catorcenaInicio, catorcenaFin,
-        cambioEstatusDesde, cambioEstatusHasta, creacionDesde, creacionHasta, estatusValor, excludeRechazadas
+        cambioEstatusDesde, cambioEstatusHasta, creacionDesde, creacionHasta, estatusValor, excludeRechazadas,
+        autorizacion: autorizacionKeys,
       }));
       const cached = cache.get<any>(cacheKey);
       if (cached) {
@@ -1596,15 +1786,15 @@ export class PropuestasController {
       let whereConditions = `pr.deleted_at IS NULL AND pr.status NOT IN ('pendiente', 'Pendiente', 'Sin solicitud activa') AND sl.status = 'Atendida'`;
       const statsParams: any[] = [];
 
+      // Multiselect (CSV); con `autorizacion` el IN va en OR más abajo (igual que getAll).
+      const statusLista = parseStatusLista(status).filter(s => !excludeRechazadas || s !== 'Rechazada');
+      const statusEnOr = autorizacionKeys.length > 0;
+      if (statusLista.length > 0 && !statusEnOr) {
+        whereConditions += ` AND pr.status IN (${statusLista.map(() => '?').join(',')})`;
+        statsParams.push(...statusLista);
+      }
       if (excludeRechazadas) {
-        if (status && status !== 'Rechazada') {
-          whereConditions += ` AND pr.status = ?`;
-          statsParams.push(status);
-        }
         whereConditions += ` AND pr.status <> 'Rechazada'`;
-      } else if (status) {
-        whereConditions += ` AND pr.status = ?`;
-        statsParams.push(status);
       }
 
       if (tipoPeriodo && tipoPeriodo !== 'todas') {
@@ -1650,12 +1840,26 @@ export class PropuestasController {
       // el universo sin filtrar y no cuadra con el listado.
       const endOfDayStr = (s: string): string => `${s} 23:59:59`;
       if (cambioEstatusDesde || cambioEstatusHasta) {
-        let sub = `EXISTS (SELECT 1 FROM historial h_ce WHERE h_ce.ref_id = pr.id AND h_ce.tipo = 'Propuesta' AND h_ce.accion = 'Cambio de estado'`;
-        if (cambioEstatusDesde) { sub += ` AND h_ce.fecha_hora >= ?`; statsParams.push(new Date(cambioEstatusDesde)); }
-        if (cambioEstatusHasta) { sub += ` AND h_ce.fecha_hora <= ?`; statsParams.push(endOfDayStr(cambioEstatusHasta)); }
-        if (estatusValor) { sub += ` AND h_ce.detalles LIKE ?`; statsParams.push(`%"despues":"${estatusValor}"%`); }
-        sub += `)`;
-        whereConditions += ` AND ${sub}`;
+        // "Cambió a ..." es multiselect: OR entre estatus de la entidad (EXISTS
+        // sobre "Cambio de estado") y estatus de autorización de circuitos
+        // (historial de autorización de la propuesta; ver utils/autorizacionFiltro).
+        // Sin selección, cualquier cambio de estado en el rango.
+        const ors: string[] = [];
+        if (estatusValorLista.estatus.length > 0 || estatusValorLista.auth.length === 0) {
+          let sub = `EXISTS (SELECT 1 FROM historial h_ce WHERE h_ce.ref_id = pr.id AND h_ce.tipo = 'Propuesta' AND h_ce.accion = 'Cambio de estado'`;
+          if (cambioEstatusDesde) { sub += ` AND h_ce.fecha_hora >= ?`; statsParams.push(new Date(cambioEstatusDesde)); }
+          if (cambioEstatusHasta) { sub += ` AND h_ce.fecha_hora <= ?`; statsParams.push(endOfDayStr(cambioEstatusHasta)); }
+          const d = sqlDetallesDespuesEn('h_ce.detalles', estatusValorLista.estatus);
+          if (d.sql) { sub += ` AND ${d.sql}`; statsParams.push(...d.params); }
+          sub += `)`;
+          ors.push(sub);
+        }
+        if (estatusValorLista.auth.length > 0) {
+          const sub = sqlPropuestasConCambioAutorizacion(estatusValorLista.auth, cambioEstatusDesde, cambioEstatusHasta);
+          ors.push(`pr.id IN (${sub.sql})`);
+          statsParams.push(...sub.params);
+        }
+        whereConditions += ` AND ${ors.length === 1 ? ors[0] : `(${ors.join(' OR ')})`}`;
       }
       if (creacionDesde || creacionHasta) {
         let sub = `EXISTS (SELECT 1 FROM historial h_cr WHERE h_cr.ref_id = pr.id AND h_cr.tipo = 'Propuesta' AND h_cr.accion IN ('Creación','Creacion','Inicio')`;
@@ -1711,6 +1915,22 @@ export class PropuestasController {
       } else if (yearInicio) {
         whereConditions += ` AND cm.fecha_inicio <= ? AND cm.fecha_fin >= ?`;
         statsParams.push(new Date(`${yearInicio}-12-31`), new Date(`${yearInicio}-01-01`));
+      }
+
+      // Filtro por autorización de circuitos (mismo EXISTS y recorte por
+      // periodo que getAll) para que los KPIs cuadren con el listado.
+      if (autorizacionKeys.length > 0) {
+        let catRango: { inicio: Date; fin: Date } | null = null;
+        if (yearInicio && yearFin && catorcenaInicio && catorcenaFin) {
+          const [ci, cf] = await Promise.all([
+            prisma.catorcenas.findFirst({ where: { a_o: parseInt(yearInicio), numero_catorcena: parseInt(catorcenaInicio) } }),
+            prisma.catorcenas.findFirst({ where: { a_o: parseInt(yearFin), numero_catorcena: parseInt(catorcenaFin) } }),
+          ]);
+          if (ci && cf) catRango = { inicio: ci.fecha_inicio, fin: cf.fecha_fin };
+        }
+        const ex = sqlStatusOAutorizacion('pr.status', statusLista, sqlExisteCaraConAutorizacion(autorizacionKeys, 'pr.id', periodoDesdeFiltro(catRango, yearInicio, yearFin)));
+        whereConditions += ` AND ${ex.sql}`;
+        statsParams.push(...ex.params);
       }
 
       if (userId && !hasFullVisibility(userRol)) {
@@ -2037,6 +2257,10 @@ export class PropuestasController {
       let campania: any = null;
       // Reservas de OTRAS propuestas desplazadas por esta venta (para notificar).
       let desplazadasVenta: DesplazadaInfo[] = [];
+      // Reservas que CRUZAN de la propuesta a la campaña en este pase a ventas.
+      // Se registran tras el commit (ver pase-ventas.service) para que la Vista
+      // Compartir pinte distinto lo que se agregue despues dentro de la campaña.
+      let vendidasIdsPase: number[] = [];
 
       // Start transaction with extended timeout (30s)
       await prisma.$transaction(async (tx) => {
@@ -2049,28 +2273,18 @@ export class PropuestasController {
           where: { cotizacion_id: cotizacion.id },
         }) : null;
 
-        // Ajuste 2026-08-25: circuitos incompletos (de menos o de más) YA NO
-        // bloquean el avance. R6 debe seguir detectando el caso de CARRERA
-        // (otra venta desplaza piezas DURANTE esta aprobación), así que se toma
-        // un snapshot ANTES del flip: solo se aborta si la propuesta estaba
-        // completa y QUEDÓ incompleta por el desplazamiento concurrente.
-        const incompletaAntesDeVender = await propuestaTieneCircuitosIncompletos(tx, propuestaId);
-
-        // 1. Flip de reservas tentativas a firmes CON guardián de colisión
-        // (reemplaza al stored proc actualizar_reservas). Lanza VentaConflictoError
-        // si alguna pieza tradicional ya está vendida por otra campaña en el período
-        // → la tx se revierte y el catch responde 409 (fail-closed, sin sold-dupes).
-        // También desplaza (soft-delete) las tentativas de otras propuestas sobre
-        // las piezas ganadas y las devuelve para notificar tras el commit.
+        // 1. Flip de reservas tentativas a firmes CON guardián de colisión.
+        // Feedback jefe 2026-09-08: la aprobación YA NO se bloquea por conflicto
+        // ni por quedar incompleta. Las piezas que ya se vendieron firme en otra
+        // campaña se QUITAN de la propuesta (el guardián las soft-deletea) y el
+        // resto se vende; la campaña puede quedar incompleta (aceptable). Sin
+        // riesgo de doble venta: esas piezas se quedan con la otra campaña.
+        // (Se removió el candado R6 y el VentaConflictoError/409.)
         const ventaResult = await venderReservasPropuestaConGuardian(tx, propuestaId);
         desplazadasVenta = ventaResult.desplazadas;
-
-        // (R6) Re-validar completeness DENTRO de la tx tras el guardián: si otra venta/
-        // campaña desplazó piezas de algún circuito durante el pase a ventas, quedó
-        // incompleto → abortar (rollback). Una propuesta que YA venía incompleta
-        // pasa de largo (política 2026-08-25: incompletas sí se venden).
-        if (!incompletaAntesDeVender && await propuestaTieneCircuitosIncompletos(tx, propuestaId)) {
-          throw new CircuitoIncompletoError();
+        vendidasIdsPase = ventaResult.vendidasIds;
+        if (ventaResult.conflictivas > 0) {
+          console.log(`[aprobar] propuesta ${propuestaId}: ${ventaResult.conflictivas} pieza(s) ya vendidas en otra campaña se quitaron; puede quedar incompleta.`);
         }
 
         // 2. Update tareas status
@@ -2325,6 +2539,19 @@ export class PropuestasController {
         }
       }, { timeout: 30000 });
 
+      // Foto del pase a ventas: que reservas se vinieron de la propuesta. Va
+      // DESPUES del commit a propósito — un fallo aquí no debe tumbar la
+      // aprobación; si no se escribe, la Vista Compartir solo deja de colorear
+      // por origen y el backfill puede repararlo.
+      if (vendidasIdsPase.length > 0) {
+        await registrarPaseVentasSeguro(propuestaId, vendidasIdsPase, {
+          campaniaId: campania?.id ?? null,
+          usuarioId: req.user?.userId,
+          usuarioNombre: req.user?.nombre,
+          origen: 'aprobacion',
+        });
+      }
+
       // #4b: notificar a los dueños de las propuestas cuyas reservas se
       // desplazaron (perdieron la pieza porque esta propuesta la vendió). Se hace
       // tras el commit para no notificar si la aprobación se revierte. Comparte el
@@ -2336,6 +2563,68 @@ export class PropuestasController {
           campanaId: propuestaId,
           origen: 'aprobacion',
         });
+      }
+
+      // #9 (UDC): al crear una campaña de UDC (aeropuerto), mandarle a Tráfico
+      // una tarea de "Seguimiento Campaña UDC". Solo UDC. Post-commit y en
+      // try/catch: un fallo aquí no debe tumbar el pase a ventas (ya commiteado).
+      if (campania) {
+        try {
+          const sapDbVenta = await getSapDatabaseDePropuesta(propuestaId);
+          if ((sapDbVenta || '').toUpperCase() === 'UDC') {
+            const yaExiste = await prisma.tareas.findFirst({
+              where: { campania_id: campania.id, tipo: 'Seguimiento Campaña UDC' },
+              select: { id: true },
+            });
+            if (!yaExiste) {
+              // "Tráfico normal" = cualquier rol de tráfico (mismo criterio que
+              // esTrafico = /trafico/i). No existe un rol "Tráfico Aeropuerto".
+              const ROLES_TRAFICO = [
+                'Gerente de Trafico', 'Coordinador de trafico',
+                'Especialista de trafico', 'Auxiliar de trafico', 'Bi Trafico',
+              ];
+              const trafico = await prisma.usuario.findMany({
+                where: { user_role: { in: ROLES_TRAFICO }, deleted_at: null },
+                select: { id: true, nombre: true, correo_electronico: true },
+              });
+              if (trafico.length > 0) {
+                await prisma.tareas.create({
+                  data: {
+                    tipo: 'Seguimiento Campaña UDC',
+                    titulo: `Seguimiento campaña UDC - ${campania.nombre}`,
+                    descripcion: `Nueva campaña de UDC (aeropuerto AICM): ${campania.nombre}. Cliente: ${solicitud?.razon_social || 'Sin nombre'}. Dar seguimiento.`,
+                    estatus: 'Pendiente',
+                    id_responsable: Number(req.user?.userId) || 0,
+                    responsable: req.user?.nombre ?? 'Sistema',
+                    id_solicitud: String(propuesta.solicitud_id ?? ''),
+                    id_propuesta: String(propuestaId),
+                    campania_id: campania.id,
+                    contenido: 'campana',
+                    id_asignado: trafico.map(u => u.id).join(','),
+                    asignado: trafico.map(u => u.nombre).join(', '),
+                    fecha_fin: cotizacion?.fecha_fin || new Date(),
+                  },
+                });
+                for (const t of trafico) {
+                  if (t.correo_electronico && await correoPermitido(t.id, 'tarea', 'Seguimiento')) {
+                    enviarCorreoTarea(
+                      propuesta.solicitud_id || 0,
+                      campania.nombre,
+                      `Seguimiento de campaña UDC: ${campania.nombre}`,
+                      cotizacion?.fecha_fin || new Date(),
+                      t.correo_electronico,
+                      t.nombre,
+                      { cliente: solicitud?.razon_social || undefined, creador: req.user?.nombre || 'Usuario', idCampania: campania.id },
+                      `https://app.qeb.mx/campanas/${campania.id}`
+                    ).catch(err => console.error('Error correo Tráfico UDC:', err));
+                  }
+                }
+              }
+            }
+          }
+        } catch (err) {
+          console.error('Error creando tarea Seguimiento Campaña UDC para Tráfico:', err);
+        }
       }
 
       // Enviar correos a Analistas asignados (Seguimiento Campaña)
@@ -2570,6 +2859,9 @@ export class PropuestasController {
       const cambioEstatusHasta = (modoHistorial === 'cambio_estatus' ? fechaHasta : '') || (req.query.cambioEstatusHasta as string);
       const creacionDesde = (modoHistorial === 'creacion' ? fechaDesde : '') || (req.query.creacionDesde as string);
       const creacionHasta = (modoHistorial === 'creacion' ? fechaHasta : '') || (req.query.creacionHasta as string);
+      // Filtro por autorización de circuitos — mismo contrato que getAll/getStats.
+      const autorizacionKeys = parseAutorizacionFiltro(req.query.autorizacion);
+      const estatusValorLista = parseEstatusValorLista(estatusValor);
       const page = Math.max(1, parseInt(req.query.page as string) || 1);
       // Tope: el desglose pide todo sin paginar pero 5000 OOMeaba el back en DO.
       // 1000 cubre ~858 propuestas activas con margen, sin reventar memoria.
@@ -2591,12 +2883,14 @@ export class PropuestasController {
       let whereConditions = `pr.deleted_at IS NULL AND pr.status NOT IN ('pendiente', 'Pendiente', 'Sin solicitud activa') AND sl.status = 'Atendida'`;
       const params: any[] = [];
 
-      if (excludeRechazadas) {
-        if (status && status !== 'Rechazada') { whereConditions += ` AND pr.status = ?`; params.push(status); }
-        whereConditions += ` AND pr.status <> 'Rechazada'`;
-      } else if (status) {
-        whereConditions += ` AND pr.status = ?`; params.push(status);
+      // Multiselect (CSV); con `autorizacion` el IN va en OR más abajo (igual que getAll).
+      const statusLista = parseStatusLista(status).filter(s => !excludeRechazadas || s !== 'Rechazada');
+      const statusEnOr = autorizacionKeys.length > 0;
+      if (statusLista.length > 0 && !statusEnOr) {
+        whereConditions += ` AND pr.status IN (${statusLista.map(() => '?').join(',')})`;
+        params.push(...statusLista);
       }
+      if (excludeRechazadas) whereConditions += ` AND pr.status <> 'Rechazada'`;
       if (tipoPeriodo && tipoPeriodo !== 'todas') { whereConditions += ` AND COALESCE(ct.tipo_periodo, 'catorcena') = ?`; params.push(tipoPeriodo); }
       if (search) {
         // OR entre tags, OR entre campos por tag (alineado con getAll/getStats).
@@ -2643,12 +2937,26 @@ export class PropuestasController {
       // el universo completo mientras el listado y los KPIs si estan acotados.
       const endOfDayStr = (d: string): string => `${d} 23:59:59`;
       if (cambioEstatusDesde || cambioEstatusHasta) {
-        let sub = `EXISTS (SELECT 1 FROM historial h_ce WHERE h_ce.ref_id = pr.id AND h_ce.tipo = 'Propuesta' AND h_ce.accion = 'Cambio de estado'`;
-        if (cambioEstatusDesde) { sub += ` AND h_ce.fecha_hora >= ?`; params.push(new Date(cambioEstatusDesde)); }
-        if (cambioEstatusHasta) { sub += ` AND h_ce.fecha_hora <= ?`; params.push(endOfDayStr(cambioEstatusHasta)); }
-        if (estatusValor) { sub += ` AND h_ce.detalles LIKE ?`; params.push(`%"despues":"${estatusValor}"%`); }
-        sub += `)`;
-        whereConditions += ` AND ${sub}`;
+        // "Cambió a ..." es multiselect: OR entre estatus de la entidad (EXISTS
+        // sobre "Cambio de estado") y estatus de autorización de circuitos
+        // (historial de autorización de la propuesta; ver utils/autorizacionFiltro).
+        // Sin selección, cualquier cambio de estado en el rango.
+        const ors: string[] = [];
+        if (estatusValorLista.estatus.length > 0 || estatusValorLista.auth.length === 0) {
+          let sub = `EXISTS (SELECT 1 FROM historial h_ce WHERE h_ce.ref_id = pr.id AND h_ce.tipo = 'Propuesta' AND h_ce.accion = 'Cambio de estado'`;
+          if (cambioEstatusDesde) { sub += ` AND h_ce.fecha_hora >= ?`; params.push(new Date(cambioEstatusDesde)); }
+          if (cambioEstatusHasta) { sub += ` AND h_ce.fecha_hora <= ?`; params.push(endOfDayStr(cambioEstatusHasta)); }
+          const d = sqlDetallesDespuesEn('h_ce.detalles', estatusValorLista.estatus);
+          if (d.sql) { sub += ` AND ${d.sql}`; params.push(...d.params); }
+          sub += `)`;
+          ors.push(sub);
+        }
+        if (estatusValorLista.auth.length > 0) {
+          const sub = sqlPropuestasConCambioAutorizacion(estatusValorLista.auth, cambioEstatusDesde, cambioEstatusHasta);
+          ors.push(`pr.id IN (${sub.sql})`);
+          params.push(...sub.params);
+        }
+        whereConditions += ` AND ${ors.length === 1 ? ors[0] : `(${ors.join(' OR ')})`}`;
       }
       if (creacionDesde || creacionHasta) {
         let sub = `EXISTS (SELECT 1 FROM historial h_cr WHERE h_cr.ref_id = pr.id AND h_cr.tipo = 'Propuesta' AND h_cr.accion IN ('Creación','Creacion','Inicio')`;
@@ -2656,6 +2964,22 @@ export class PropuestasController {
         if (creacionHasta) { sub += ` AND h_cr.fecha_hora <= ?`; params.push(endOfDayStr(creacionHasta)); }
         sub += `)`;
         whereConditions += ` AND ${sub}`;
+      }
+
+      // Filtro por autorización de circuitos (mismo criterio que getAll/getStats;
+      // con filtro de catorcena solo cuentan los circuitos que la solapan).
+      if (autorizacionKeys.length > 0) {
+        let catRango: { inicio: Date; fin: Date } | null = null;
+        if (yearInicio && yearFin && catorcenaInicio && catorcenaFin) {
+          const [ci, cf] = await Promise.all([
+            prisma.catorcenas.findFirst({ where: { a_o: parseInt(yearInicio), numero_catorcena: parseInt(catorcenaInicio) } }),
+            prisma.catorcenas.findFirst({ where: { a_o: parseInt(yearFin), numero_catorcena: parseInt(catorcenaFin) } }),
+          ]);
+          if (ci && cf) catRango = { inicio: ci.fecha_inicio, fin: cf.fecha_fin };
+        }
+        const ex = sqlStatusOAutorizacion('pr.status', statusLista, sqlExisteCaraConAutorizacion(autorizacionKeys, 'pr.id', periodoDesdeFiltro(catRango, yearInicio, yearFin)));
+        whereConditions += ` AND ${ex.sql}`;
+        params.push(...ex.params);
       }
 
       // Visibility
@@ -2937,69 +3261,22 @@ export class PropuestasController {
       const { id } = req.params;
       const propuestaId = parseInt(id);
 
-      const query = `
-        SELECT
-          GROUP_CONCAT(DISTINCT rsv.id ORDER BY rsv.id SEPARATOR ',') as rsv_ids,
-          MIN(i.id) as id,
-          CASE
-            WHEN rsv.grupo_completo_id IS NOT NULL
-            THEN CONCAT(SUBSTRING_INDEX(MIN(i.codigo_unico), '_', 1), '_completo_', SUBSTRING_INDEX(MIN(i.codigo_unico), '_', -1))
-            ELSE MIN(i.codigo_unico)
-          END as codigo_unico,
-          MAX(sc.id) AS solicitud_caras_id,
-          MIN(i.mueble) as mueble,
-          MIN(i.estado) as estado,
-          MIN(i.municipio) as municipio,
-          MIN(i.ubicacion) as ubicacion,
-          CASE
-            WHEN rsv.grupo_completo_id IS NOT NULL THEN 'Completo'
-            ELSE MIN(i.tipo_de_cara)
-          END as tipo_de_cara,
-          CAST(COUNT(DISTINCT rsv.id) AS UNSIGNED) AS caras_totales,
-          CAST(SUM(CASE WHEN rsv.estatus IN ('Bonificado', 'Vendido bonificado') OR sc.articulo LIKE 'BF%' OR sc.articulo LIKE 'CF%' THEN 1 ELSE 0 END) AS UNSIGNED) AS caras_bonificadas,
-          CAST(SUM(CASE WHEN rsv.estatus NOT IN ('Bonificado', 'Vendido bonificado') AND sc.articulo NOT LIKE 'BF%' AND sc.articulo NOT LIKE 'CF%' THEN 1 ELSE 0 END) AS UNSIGNED) AS caras_renta,
-          MIN(i.latitud) as latitud,
-          MIN(i.longitud) as longitud,
-          MIN(i.plaza) as plaza,
-          MAX(rsv.estatus) as estatus_reserva,
-          MAX(sc.articulo) as articulo,
-          MAX(sc.tipo) as tipo_medio,
-          MAX(sc.inicio_periodo) as inicio_periodo,
-          MAX(sc.fin_periodo) as fin_periodo,
-          MIN(i.tradicional_digital) as tradicional_digital,
-          MIN(i.mueble) as tipo_de_mueble,
-          MIN(i.ancho) as ancho,
-          MIN(i.alto) as alto,
-          MIN(i.nivel_socioeconomico) as nivel_socioeconomico,
-          COALESCE(MAX(sc.tarifa_publica), MIN(i.tarifa_publica), 0) as tarifa_publica,
-          COALESCE(MAX(sc.costo / NULLIF(sc.caras, 0)), 0) as tarifa_bruta_sc,
-          COALESCE(rsv.grupo_completo_id, rsv.id) as grupo_completo_id,
-          cat.numero_catorcena,
-          cat.año as anio_catorcena,
-          MAX(sc.formato) as formato
-        FROM inventarios i
-          INNER JOIN espacio_inventario epIn ON i.id = epIn.inventario_id
-          INNER JOIN reservas rsv ON epIn.id = rsv.inventario_id AND rsv.deleted_at IS NULL
-          INNER JOIN solicitudCaras sc ON sc.id = rsv.solicitudCaras_id
-          LEFT JOIN catorcenas cat ON sc.inicio_periodo BETWEEN cat.fecha_inicio AND cat.fecha_fin
-        WHERE sc.idquote = ?
-        GROUP BY COALESCE(rsv.grupo_completo_id, rsv.id), cat.numero_catorcena, cat.año
-        ORDER BY cat.año DESC, cat.numero_catorcena DESC, MIN(rsv.id) DESC
-      `;
+      // Red de seguridad del versionado: si algun flujo que creo reservas no
+      // paso por los ganchos (o el circuito se completo por otra via), al abrir
+      // la Vista Compartir se registra la version. Es idempotente y barato.
+      await evaluarCompletadoSeguro(propuestaId, {
+        usuarioId: req.user?.userId,
+        usuarioNombre: req.user?.nombre,
+        origen: 'lectura-compartir',
+      });
 
-      const inventario = await prisma.$queryRawUnsafe(query, String(propuestaId)) as any[];
-
-      // Convert BigInts to numbers to avoid serialization errors
-      const serializedInventario = inventario.map(item => ({
-        ...item,
-        caras_totales: Number(item.caras_totales),
-        caras_bonificadas: Number(item.caras_bonificadas),
-        caras_renta: Number(item.caras_renta),
-      }));
+      // Ultima version completada de cada circuito + 'no_vigente' en gris.
+      // Mismo SQL base que el endpoint publico (inventario-propuesta.service).
+      const inventario = await getInventarioPropuestaConVersion(propuestaId);
 
       res.json({
         success: true,
-        data: serializedInventario,
+        data: inventario,
       });
     } catch (error) {
       console.error('Error en getInventarioReservado propuesta:', error);
@@ -3021,45 +3298,21 @@ export class PropuestasController {
         idsParam.split(',').map(s => parseInt(s.trim(), 10)).filter(n => Number.isFinite(n))
       );
 
-      // Mismo query que getInventarioReservado (puntos reservados de la propuesta)
-      const query = `
-        SELECT
-          MIN(i.id) as id,
-          CASE
-            WHEN rsv.grupo_completo_id IS NOT NULL
-            THEN CONCAT(SUBSTRING_INDEX(MIN(i.codigo_unico), '_', 1), '_completo_', SUBSTRING_INDEX(MIN(i.codigo_unico), '_', -1))
-            ELSE MIN(i.codigo_unico)
-          END as codigo_unico,
-          MIN(i.mueble) as mueble,
-          MIN(i.ubicacion) as ubicacion,
-          CASE
-            WHEN rsv.grupo_completo_id IS NOT NULL THEN 'Completo'
-            ELSE MIN(i.tipo_de_cara)
-          END as tipo_de_cara,
-          CAST(COUNT(DISTINCT rsv.id) AS UNSIGNED) AS caras_totales,
-          MIN(i.latitud) as latitud,
-          MIN(i.longitud) as longitud,
-          MIN(i.plaza) as plaza
-        FROM inventarios i
-          INNER JOIN espacio_inventario epIn ON i.id = epIn.inventario_id
-          INNER JOIN reservas rsv ON epIn.id = rsv.inventario_id AND rsv.deleted_at IS NULL
-          INNER JOIN solicitudCaras sc ON sc.id = rsv.solicitudCaras_id
-        WHERE sc.idquote = ?
-        GROUP BY COALESCE(rsv.grupo_completo_id, rsv.id)
-      `;
+      // Mismas filas que la vista publica (ultima version completada por
+      // circuito; las piezas desplazadas/quitadas vienen como 'no_vigente').
+      const inventario = await getInventarioPropuestaConVersion(propuestaId);
 
-      const inventario = await prisma.$queryRawUnsafe(query, String(propuestaId)) as any[];
-
-      // Filtrar por seleccion y dedup por id de inventario (un punto por ubicacion)
-      const seen = new Set<number>();
-      const puntos = inventario.filter(item => {
+      // Filtrar por seleccion y dedup por id de inventario (un punto por ubicacion).
+      // Si una pieza aparece vigente en una catorcena y no vigente en otra, gana la vigente.
+      const porInv = new Map<number, typeof inventario[number]>();
+      for (const item of inventario) {
         const invId = Number(item.id);
-        if (selectedIds.size > 0 && !selectedIds.has(invId)) return false;
-        if (item.latitud == null || item.longitud == null) return false;
-        if (seen.has(invId)) return false;
-        seen.add(invId);
-        return true;
-      });
+        if (selectedIds.size > 0 && !selectedIds.has(invId)) continue;
+        if (item.latitud == null || item.longitud == null) continue;
+        const prev = porInv.get(invId);
+        if (!prev || (prev.estado_version === 'no_vigente' && item.estado_version !== 'no_vigente')) porInv.set(invId, item);
+      }
+      const puntos = [...porInv.values()];
 
       const esc = (v: any) => String(v ?? '')
         .replace(/&/g, '&amp;')
@@ -3068,8 +3321,8 @@ export class PropuestasController {
 
       const placemarks = puntos.map(i => `
     <Placemark>
-      <name>${esc(i.codigo_unico)}</name>
-      <description><![CDATA[Plaza: ${i.plaza || 'N/A'}<br/>Tipo: ${i.tipo_de_cara || 'N/A'}<br/>Formato: ${i.mueble || 'N/A'}<br/>Ubicacion: ${i.ubicacion || 'N/A'}<br/>Caras: ${Number(i.caras_totales)}]]></description>
+      <name>${esc(i.codigo_unico)}${i.estado_version === 'no_vigente' ? ' (Reasignando)' : ''}${i.origen_reserva === 'campana' ? ' [Nuevo en campaña]' : ''}</name>
+      <description><![CDATA[Plaza: ${i.plaza || 'N/A'}<br/>Tipo: ${i.tipo_de_cara || 'N/A'}<br/>Formato: ${i.mueble || 'N/A'}<br/>Ubicacion: ${i.ubicacion || 'N/A'}<br/>Caras: ${Number(i.caras_totales)}${i.estado_version === 'no_vigente' ? '<br/><b>Estado:</b> Reasignando' : ''}]]></description>
       <Point><coordinates>${i.longitud},${i.latitud},0</coordinates></Point>
     </Placemark>`).join('');
 
@@ -3161,66 +3414,19 @@ export class PropuestasController {
         }
       }
 
-      // Get inventory
-      const inventarioQuery = `
-        SELECT
-          GROUP_CONCAT(DISTINCT rsv.id ORDER BY rsv.id SEPARATOR ',') as rsv_ids,
-          MIN(i.id) as id,
-          CASE
-            WHEN rsv.grupo_completo_id IS NOT NULL
-            THEN CONCAT(SUBSTRING_INDEX(MIN(i.codigo_unico), '_', 1), '_completo_', SUBSTRING_INDEX(MIN(i.codigo_unico), '_', -1))
-            ELSE MIN(i.codigo_unico)
-          END as codigo_unico,
-          MAX(sc.id) AS solicitud_caras_id,
-          MIN(i.mueble) as mueble,
-          MIN(i.estado) as estado,
-          MIN(i.municipio) as municipio,
-          MIN(i.ubicacion) as ubicacion,
-          CASE
-            WHEN rsv.grupo_completo_id IS NOT NULL THEN 'Completo'
-            ELSE MIN(i.tipo_de_cara)
-          END as tipo_de_cara,
-          CAST(COUNT(DISTINCT rsv.id) AS UNSIGNED) AS caras_totales,
-          CAST(SUM(CASE WHEN rsv.estatus IN ('Bonificado', 'Vendido bonificado') OR sc.articulo LIKE 'BF%' OR sc.articulo LIKE 'CF%' THEN 1 ELSE 0 END) AS UNSIGNED) AS caras_bonificadas,
-          CAST(SUM(CASE WHEN rsv.estatus NOT IN ('Bonificado', 'Vendido bonificado') AND sc.articulo NOT LIKE 'BF%' AND sc.articulo NOT LIKE 'CF%' THEN 1 ELSE 0 END) AS UNSIGNED) AS caras_renta,
-          MIN(i.latitud) as latitud,
-          MIN(i.longitud) as longitud,
-          MIN(i.plaza) as plaza,
-          MAX(rsv.estatus) as estatus_reserva,
-          MAX(sc.articulo) as articulo,
-          MAX(sc.tipo) as tipo_medio,
-          MAX(sc.inicio_periodo) as inicio_periodo,
-          MAX(sc.fin_periodo) as fin_periodo,
-          MIN(i.tradicional_digital) as tradicional_digital,
-          MIN(i.mueble) as tipo_de_mueble,
-          MIN(i.ancho) as ancho,
-          MIN(i.alto) as alto,
-          MIN(i.nivel_socioeconomico) as nivel_socioeconomico,
-          COALESCE(MAX(sc.tarifa_publica), MIN(i.tarifa_publica), 0) as tarifa_publica,
-          COALESCE(MAX(sc.costo / NULLIF(sc.caras, 0)), 0) as tarifa_bruta_sc,
-          COALESCE(rsv.grupo_completo_id, rsv.id) as grupo_completo_id,
-          cat.numero_catorcena,
-          cat.año as anio_catorcena,
-          MAX(sc.formato) as formato
-        FROM inventarios i
-          INNER JOIN espacio_inventario epIn ON i.id = epIn.inventario_id
-          INNER JOIN reservas rsv ON epIn.id = rsv.inventario_id AND rsv.deleted_at IS NULL
-          INNER JOIN solicitudCaras sc ON sc.id = rsv.solicitudCaras_id
-          LEFT JOIN catorcenas cat ON sc.inicio_periodo BETWEEN cat.fecha_inicio AND cat.fecha_fin
-        WHERE sc.idquote = ?
-        GROUP BY COALESCE(rsv.grupo_completo_id, rsv.id), cat.numero_catorcena, cat.año
-        ORDER BY cat.año DESC, cat.numero_catorcena DESC, MIN(rsv.id) DESC
-      `;
+      // Inventario: ultima version completada de cada circuito (las piezas
+      // desplazadas/quitadas despues vienen como estado_version 'no_vigente').
+      // Endpoint publico: solo lee, NO evalua/escribe versiones.
+      // El motivo técnico de una pieza no vigente (desplazada, eliminada,
+      // reasignada) es información interna: al cliente solo le llega el estado
+      // "Reasignando". Se quita del payload aquí, no en el front.
+      const serializedInventario = (await getInventarioPropuestaConVersion(propuestaId))
+        .map(({ motivo_no_vigente: _motivo, ...fila }) => fila);
 
-      const inventario = await prisma.$queryRawUnsafe(inventarioQuery, String(propuestaId)) as any[];
-
-      // Convert BigInts to numbers
-      const serializedInventario = inventario.map(item => ({
-        ...item,
-        caras_totales: Number(item.caras_totales),
-        caras_bonificadas: Number(item.caras_bonificadas),
-        caras_renta: Number(item.caras_renta),
-      }));
+      // Capas de POI / poligonos con las que Trafico armo cada circuito. Al
+      // cliente solo le llegan las marcadas visible_cliente (lo decide Trafico
+      // por capa). Ver capas-mapa.service.ts.
+      const capas = await listarCapasPropuesta(propuestaId, { soloVisibles: true });
 
       res.json({
         success: true,
@@ -3263,6 +3469,7 @@ export class PropuestasController {
           } : null,
           caras,
           inventario: serializedInventario,
+          capas,
         },
       });
     } catch (error) {
@@ -3288,6 +3495,13 @@ export class PropuestasController {
         return;
       }
 
+      // Bloqueo Ajuste Comercial: Tráfico no reserva mientras el asesor la tiene.
+      const bloqueoAC = await bloqueoAjusteComercialPropuesta(prisma, propuestaId, req.user?.rol);
+      if (bloqueoAC) {
+        res.status(403).json({ success: false, error: bloqueoAC });
+        return;
+      }
+
       // 0. Get all solicitudCaras IDs for duplicate check
       const proposalCaras = await prisma.solicitudCaras.findMany({
         where: { idquote: String(propuestaId) },
@@ -3302,6 +3516,17 @@ export class PropuestasController {
 
       if (!propuesta) {
         res.status(404).json({ success: false, error: 'Propuesta no encontrada' });
+        return;
+      }
+
+      // Guard: no reservar sobre propuesta ya pasada a ventas. El modal de Ajuste de Caras
+      // en NotificacionesPage dejaba agregar caras aquí y nacían 'Reservado' colgadas
+      // (caso Oral B 30-oct-2026: 116 caras cat 23 invisibles para candados).
+      if (propuesta.status === 'Aprobada' || propuesta.status === 'Pase a ventas') {
+        res.status(403).json({
+          success: false,
+          error: 'La propuesta ya pasó a ventas. Agrega las reservas desde Campañas.',
+        });
         return;
       }
 
@@ -3554,10 +3779,10 @@ export class PropuestasController {
             createdReservas.push(lockResult.reserva);
           } else {
             console.warn(`[Race] espacio ${w.espacioId} conflicto de reserva en período`);
-            omitidosDetalle.push({
-              inventario_id: w.invId,
-              motivo: inesperado ? 'Error inesperado al reservar — reintenta' : 'Ocupado en el periodo (lo ganó otra reserva)',
-            });
+            const motivo = lockResult.reason === 'BLOCKED'
+              ? 'Inventario no disponible/inhabilitado'
+              : inesperado ? 'Error inesperado al reservar — reintenta' : 'Ocupado en el periodo (lo ganó otra reserva)';
+            omitidosDetalle.push({ inventario_id: w.invId, motivo });
           }
         }
         // Progreso por lote
@@ -3620,6 +3845,43 @@ export class PropuestasController {
           select: { id: true, codigo_unico: true },
         });
         for (const i of invsOm) codigosOmitidos.set(i.id, i.codigo_unico);
+      }
+
+      // Versionado Vista Compartir: si algun circuito llego a N/N, guardar la
+      // fecha de completado y la foto de sus reservas. Acotado a los circuitos
+      // de lo recien creado (evaluar toda la propuesta cuesta ~0.9 s en las grandes).
+      if (createdReservas.length > 0) {
+        await evaluarCompletadoPorReservasSeguro(createdReservas.map(r => r.id), { usuarioId: req.user?.userId, usuarioNombre: req.user?.nombre, origen: 'createReservas' });
+      }
+
+      // Audit historial 'Creación de reservas' (hueco previo al caso Oral B:
+      // se auditaba eliminación pero no creación — por eso no se sabía quién
+      // habia agregado las 116 caras colgadas). Espeja a 'Eliminación de reservas'.
+      if (createdReservas.length > 0 && solicitudCaraId) {
+        try {
+          const caraInfo = await prisma.solicitudCaras.findUnique({
+            where: { id: parseInt(solicitudCaraId) },
+            select: { articulo: true, formato: true, inicio_periodo: true },
+          });
+          const catorcena = caraInfo?.inicio_periodo ? await catorcenaLabel(caraInfo.inicio_periodo) : null;
+          await prisma.historial.create({
+            data: {
+              tipo: 'Propuesta',
+              ref_id: propuestaId,
+              accion: 'Creación de reservas',
+              fecha_hora: new Date(),
+              detalles: JSON.stringify({
+                usuario: userName,
+                usuarioId: userId,
+                origen: 'propuesta',
+                reservas_creadas: createdReservas.length,
+                circuitos: [{ articulo: caraInfo?.articulo, formato: caraInfo?.formato, catorcena }],
+              }),
+            },
+          });
+        } catch (err) {
+          console.error('[audit creación de reservas propuesta] fallo:', err);
+        }
       }
 
       res.json({
@@ -3720,6 +3982,117 @@ export class PropuestasController {
     }
   }
 
+  // Historial de inventario del circuito: reservas que salieron (quitadas /
+  // desplazadas / por bloqueo) — reservas SOFT-eliminadas (deleted_at != null).
+  // Devuelve además `disponible` (si se puede volver a reservar hoy en el
+  // periodo de la cara) y `motivo_salida` (Bloqueado / Desplazado / Quitado).
+  // El tab "Historial" del buscador filtra por cara en el front.
+  async getReservasHistorial(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      const propuestaId = parseInt(id);
+
+      // Reservas soft-eliminadas del circuito + estado actual del inventario +
+      // ¿el espacio está ocupado FIRME por alguien más en el periodo de la cara?
+      const query = `
+        SELECT
+          rsv.id as reserva_id,
+          rsv.inventario_id as espacio_id,
+          i.id as inventario_id,
+          i.codigo_unico,
+          i.tipo_de_cara,
+          i.mueble as formato,
+          i.ubicacion,
+          i.isla,
+          i.plaza,
+          i.municipio,
+          i.ancho,
+          i.alto,
+          i.tradicional_digital,
+          i.estatus as estatus_inventario,
+          rsv.estatus,
+          rsv.estatus_original,
+          rsv.deleted_at,
+          sc.id as solicitud_cara_id,
+          sc.articulo,
+          sc.inicio_periodo,
+          sc.fin_periodo,
+          CASE
+            WHEN i.estatus IN (${ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL}) THEN 0
+            WHEN i.tradicional_digital = 'Digital' THEN 1
+            WHEN EXISTS (
+              SELECT 1 FROM reservas r2
+                INNER JOIN solicitudCaras sc2 ON sc2.id = r2.solicitudCaras_id
+              WHERE r2.inventario_id = rsv.inventario_id
+                AND r2.deleted_at IS NULL
+                AND r2.estatus IN ('Vendido', 'Vendido bonificado', 'Con Arte', 'Sin Arte')
+                AND sc2.inicio_periodo <= sc.fin_periodo
+                AND sc2.fin_periodo >= sc.inicio_periodo
+            ) THEN 0
+            ELSE 1
+          END as disponible
+        FROM reservas rsv
+          INNER JOIN espacio_inventario epIn ON rsv.inventario_id = epIn.id
+          INNER JOIN inventarios i ON epIn.inventario_id = i.id
+          INNER JOIN solicitudCaras sc ON sc.id = rsv.solicitudCaras_id
+        WHERE sc.idquote = ?
+          AND rsv.deleted_at IS NOT NULL
+          -- R5 (Jos): si el espacio ya se REGRESÓ (existe reserva ACTIVA de la
+          -- MISMA cara), sale del historial. Solo quedan los que se quitaron y
+          -- siguen fuera; al regresar uno, desaparece del historial.
+          AND NOT EXISTS (
+            SELECT 1 FROM reservas ract
+            WHERE ract.inventario_id = rsv.inventario_id
+              AND ract.solicitudCaras_id = rsv.solicitudCaras_id
+              AND ract.deleted_at IS NULL
+          )
+        ORDER BY rsv.deleted_at DESC, rsv.id DESC
+      `;
+      const rows = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(query, String(propuestaId));
+
+      // Motivo de salida: cruzar con historial 'Reservas desplazadas' (guarda los
+      // codigo_unico desplazados). Bloqueado manda; si no, desplazado vs quitado.
+      const desplazados = new Set<string>();
+      try {
+        const hist = await prisma.historial.findMany({
+          where: { ref_id: propuestaId, accion: 'Reservas desplazadas' },
+          select: { detalles: true },
+        });
+        for (const h of hist) {
+          try {
+            const d = JSON.parse(h.detalles || '{}');
+            const cods: string[] = Array.isArray(d?.codigos) ? d.codigos : [];
+            cods.forEach(c => desplazados.add(String(c).toUpperCase()));
+          } catch { /* detalles no-JSON: ignorar */ }
+        }
+      } catch { /* sin historial: ignorar */ }
+
+      const data = rows.map(r => {
+        const est = String(r.estatus_inventario || '');
+        const cod = String(r.codigo_unico || '').toUpperCase();
+        const bloqueado = esInventarioNoUtilizable(est);
+        // 'Bloqueado' legacy conserva su etiqueta (filas pre-rename); lo demás
+        // no-utilizable (No Disponible, Inactivo) sale como 'No Disponible'.
+        const motivo_salida = bloqueado
+          ? (est === 'Inhabilitado' ? 'Inhabilitado' : est === 'Bloqueado' ? 'Bloqueado' : 'No Disponible')
+          : (desplazados.has(cod) ? 'Desplazado' : 'Quitado');
+        const disponible = Number(r.disponible) === 1;
+        return {
+          ...r,
+          disponible,
+          motivo_salida,
+          motivo_no_disponible: disponible ? null : (bloqueado ? (est === 'Inhabilitado' ? 'Inventario inhabilitado' : 'Inventario no disponible') : 'Ocupado en el periodo'),
+        };
+      });
+
+      res.json({ success: true, data });
+    } catch (error) {
+      console.error('Error en getReservasHistorial:', error);
+      const message = error instanceof Error ? error.message : 'Error al obtener historial';
+      res.status(500).json({ success: false, error: message });
+    }
+  }
+
   // Delete reservas
   async deleteReservas(req: AuthRequest, res: Response): Promise<void> {
     try {
@@ -3733,6 +4106,13 @@ export class PropuestasController {
         return;
       }
 
+      // Bloqueo Ajuste Comercial: Tráfico no elimina mientras el asesor la tiene.
+      const bloqueoACDel = await bloqueoAjusteComercialPropuesta(prisma, parseInt(id), req.user?.rol);
+      if (bloqueoACDel) {
+        res.status(403).json({ success: false, error: bloqueoACDel });
+        return;
+      }
+
       // Obtener propuesta para notificar a usuarios asignados
       const propuestaId = id ? parseInt(id) : null;
       const propuesta = propuestaId ? await prisma.propuesta.findFirst({
@@ -3742,8 +4122,23 @@ export class PropuestasController {
       // Obtener info de reservas antes de eliminar para historial + emit liberación
       const reservasInfo = await prisma.reservas.findMany({
         where: { id: { in: reservaIds } },
-        select: { id: true, solicitudCaras_id: true, inventario_id: true },
+        select: { id: true, solicitudCaras_id: true, inventario_id: true, APS: true },
       });
+
+      // Guard servidor: una reserva con APS asignado NUNCA se elimina por esta vía
+      // (mismo criterio que la limpieza de duplicados: el APS ya vive en SAP y
+      // quitarla aquí genera desfase). El candado del front solo cubre la cara
+      // seleccionada; el modo Eliminar Masivo arrastraba equivalentes posteados
+      // de otras catorcenas sin revisarlos. Todo-o-nada: no se borra ninguna.
+      const bloqueadasAps = reservasInfo.filter(r => r.APS != null && r.APS > 0);
+      if (bloqueadasAps.length > 0) {
+        res.status(409).json({
+          success: false,
+          error: `${bloqueadasAps.length} reserva(s) tienen APS asignado y no se pueden eliminar (revisar con SAP)`,
+          bloqueadas: bloqueadasAps.map(r => ({ id: r.id, APS: r.APS })),
+        });
+        return;
+      }
       const caraIds = [...new Set(reservasInfo.map(r => r.solicitudCaras_id).filter(Boolean))];
       const carasInfo = caraIds.length > 0 ? await prisma.solicitudCaras.findMany({
         where: { id: { in: caraIds as number[] } },
@@ -3785,6 +4180,12 @@ export class PropuestasController {
 
       // Registrar en historial
       if (propuestaId) {
+        // Enriquecer con CATORCENA (feedback Jos: antes no decía de qué cat).
+        const circuitosElim = await Promise.all(carasInfo.map(async c => ({
+          articulo: c.articulo,
+          formato: c.formato,
+          catorcena: await catorcenaLabel(c.inicio_periodo),
+        })));
         await prisma.historial.create({
           data: {
             tipo: 'Propuesta',
@@ -3795,7 +4196,7 @@ export class PropuestasController {
               usuario: userName,
               origen: 'propuesta',
               reservas_eliminadas: reservaIds.length,
-              circuitos: carasInfo.map(c => ({ articulo: c.articulo, formato: c.formato })),
+              circuitos: circuitosElim,
             }),
           },
         });
@@ -3862,6 +4263,65 @@ export class PropuestasController {
   }
 
 
+  // Bloquear / desbloquear un circuito (solicitudCaras) de la propuesta. SOLO
+  // Tráfico. Al bloquear, las reservas del circuito pasan a EXCLUSIVAS
+  // ('Reservado Bloqueado'): ocupan como un vendido (nadie más las aparta ni las
+  // roba una campaña) y se le quita la pieza a otras propuestas que la tenían en
+  // multireserva. Al desbloquear regresan a 'Reservado' (vuelve la multireserva).
+  async toggleBloqueoCircuito(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const { id, caraId } = req.params;
+      const propuestaId = parseInt(id);
+      const solicitudCaraId = parseInt(caraId);
+      const activo = req.body?.activo === true || req.body?.activo === 'true';
+
+      // Gate de rol: solo Tráfico gestiona el bloqueo de circuitos.
+      if (!esTrafico(req.user?.rol)) {
+        res.status(403).json({ success: false, error: 'Solo Tráfico puede bloquear o desbloquear circuitos.' });
+        return;
+      }
+
+      // La cara debe pertenecer a esta propuesta (idquote = id de la propuesta).
+      const cara = await prisma.solicitudCaras.findUnique({
+        where: { id: solicitudCaraId },
+        select: { id: true, idquote: true },
+      });
+      if (!cara || String(cara.idquote) !== String(propuestaId)) {
+        res.status(404).json({ success: false, error: 'Circuito no encontrado en esta propuesta.' });
+        return;
+      }
+
+      const ctx = { usuarioNombre: req.user?.nombre, usuarioId: req.user?.userId };
+      if (activo) {
+        const r = await bloquearCircuitoPropuesta(solicitudCaraId, ctx);
+        res.json({
+          success: true,
+          bloqueado: true,
+          bloqueadas: r.bloqueadas,
+          desplazadas: r.desplazadas.length,
+          message: r.bloqueadas > 0
+            ? `Circuito bloqueado (${r.bloqueadas} reserva(s) apartadas en exclusiva` +
+              (r.desplazadas.length ? `, ${r.desplazadas.length} desplazada(s) de otras propuestas).` : ').')
+            : 'El circuito no tiene reservas que bloquear.',
+        });
+      } else {
+        const r = await desbloquearCircuitoPropuesta(solicitudCaraId, ctx);
+        res.json({
+          success: true,
+          bloqueado: false,
+          desbloqueadas: r.desbloqueadas,
+          message: r.desbloqueadas > 0
+            ? `Circuito desbloqueado (${r.desbloqueadas} reserva(s) regresan a multireserva).`
+            : 'El circuito no estaba bloqueado.',
+        });
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Error al cambiar el bloqueo del circuito';
+      res.status(500).json({ success: false, error: message });
+    }
+  }
+
+
   // Toggle reserva (Immediate Save)
   async toggleReserva(req: AuthRequest, res: Response): Promise<void> {
     try {
@@ -3870,6 +4330,13 @@ export class PropuestasController {
       const { inventarioId, solicitudCaraId, clienteId, tipo, fechaInicio, fechaFin } = req.body;
       const userId = req.user?.userId;
       const userName = req.user?.nombre || 'Usuario';
+
+      // Bloqueo Ajuste Comercial: Tráfico no reserva mientras el asesor la tiene.
+      const bloqueoACToggle = await bloqueoAjusteComercialPropuesta(prisma, propuestaId, req.user?.rol);
+      if (bloqueoACToggle) {
+        res.status(403).json({ success: false, error: bloqueoACToggle });
+        return;
+      }
 
       // 0. Get all solicitudCaras IDs for duplicates check
       const proposalCaras = await prisma.solicitudCaras.findMany({
@@ -3995,6 +4462,24 @@ export class PropuestasController {
         return;
       }
 
+      // CANDADO DE ESTATUS: necesario aquí porque la REACTIVACIÓN de una reserva
+      // soft-deleted (más abajo) NO pasa por createReservaConLock. Sin esto,
+      // bloquear una pieza (lo que libera su reserva) y volver a pedirla la
+      // reactivaba aunque estuviera No Disponible/Inhabilitada (QA dev 14-oct,
+      // reserva 678075). Para el branch de crear es redundante pero inofensivo:
+      // el check race-safe sigue viviendo dentro del lock.
+      const invEstatusToggle = await prisma.inventarios.findUnique({
+        where: { id: parseInt(inventarioId) },
+        select: { estatus: true },
+      });
+      if (esInventarioNoUtilizable(invEstatusToggle?.estatus)) {
+        res.status(409).json({
+          success: false,
+          error: 'Este inventario está marcado como No Disponible o Inhabilitado y no se puede reservar.',
+        });
+        return;
+      }
+
       // Validar que el espacio no esté ya bloqueado por OTRA propuesta en el
       // período. Antes este endpoint no validaba contra otras propuestas y por
       // ahí se colaba parte de las dupes en producción.
@@ -4074,7 +4559,9 @@ export class PropuestasController {
         if (!lockResult.ok) {
           res.status(409).json({
             success: false,
-            error: 'Conflicto de reserva: el inventario ya está ocupado en este período. Refresca y vuelve a intentar.',
+            error: lockResult.reason === 'BLOCKED'
+              ? 'Este inventario está marcado como No Disponible o Inhabilitado y no se puede reservar.'
+              : 'Conflicto de reserva: el inventario ya está ocupado en este período. Refresca y vuelve a intentar.',
           });
           return;
         }
@@ -4119,6 +4606,39 @@ export class PropuestasController {
       // Emitir evento de socket
       emitToPropuesta(propuestaId, SOCKET_EVENTS.RESERVA_CREADA, { propuestaId });
       emitToAll(SOCKET_EVENTS.RESERVA_CREADA, { propuestaId });
+
+      // Versionado Vista Compartir (ver circuito-completado.service). Acotado a
+      // la reserva recien creada: el toggle se usa pieza por pieza y evaluar
+      // toda la propuesta en cada clic era medio segundo extra por clic.
+      await evaluarCompletadoPorReservasSeguro([newReserva.id], { usuarioId: userId, usuarioNombre: userName, origen: 'toggleReserva' });
+
+      // Audit historial 'Creación de reservas' (toggle individual). Hueco previo al
+      // caso Oral B: createReservas lo audita pero toggleReserva pasaba silencioso.
+      try {
+        const caraForAudit = await prisma.solicitudCaras.findUnique({
+          where: { id: parseInt(solicitudCaraId) },
+          select: { articulo: true, formato: true, inicio_periodo: true },
+        });
+        const catorcena = caraForAudit?.inicio_periodo ? await catorcenaLabel(caraForAudit.inicio_periodo) : null;
+        await prisma.historial.create({
+          data: {
+            tipo: 'Propuesta',
+            ref_id: propuestaId,
+            accion: 'Creación de reservas',
+            fecha_hora: new Date(),
+            detalles: JSON.stringify({
+              usuario: userName,
+              usuarioId: userId,
+              origen: 'propuesta',
+              reservas_creadas: 1,
+              via: 'toggleReserva',
+              circuitos: [{ articulo: caraForAudit?.articulo, formato: caraForAudit?.formato, catorcena }],
+            }),
+          },
+        });
+      } catch (err) {
+        console.error('[audit creación de reservas toggleReserva] fallo:', err);
+      }
 
       res.json({
         success: true,
@@ -4268,6 +4788,11 @@ export class PropuestasController {
       }
 
       // Update campania dates if provided
+      // Historial: capturar periodo ANTES→DESPUÉS del cambio de fechas para que el
+      // BI pueda mostrar el traslado. fmtP → YYYY-MM-DD en UTC (evita el shift de TZ).
+      let periodoAntes = '';
+      let periodoDespues = '';
+      const fmtP = (d?: Date | null): string => d ? `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}` : '';
       if (year_inicio !== undefined || catorcena_inicio !== undefined || year_fin !== undefined || catorcena_fin !== undefined) {
         // Find the cotizacion and campania
         const cotizacion = await prisma.cotizacion.findFirst({
@@ -4275,6 +4800,10 @@ export class PropuestasController {
         });
 
         if (cotizacion) {
+          // Periodo ANTERIOR (aún no actualizado): fechas actuales de la cotización.
+          const oldIni = (cotizacion as { fecha_inicio?: Date | null }).fecha_inicio ?? null;
+          const oldFin = (cotizacion as { fecha_fin?: Date | null }).fecha_fin ?? null;
+          periodoAntes = `${fmtP(oldIni)} – ${fmtP(oldFin)}`;
           // Detectar tipo_periodo para interpretar correctamente catorcena_inicio/catorcena_fin
           const tipoPeriodo = (cotizacion as { tipo_periodo?: string }).tipo_periodo || 'catorcena';
           let fechaInicio: Date | undefined;
@@ -4308,6 +4837,11 @@ export class PropuestasController {
             }
           }
 
+          // Periodo NUEVO: fechas calculadas (o las viejas si ese extremo no cambió).
+          const newIni = fechaInicio ?? oldIni;
+          const newFin = fechaFin ?? oldFin;
+          periodoDespues = `${fmtP(newIni)} – ${fmtP(newFin)}`;
+
           if (fechaInicio || fechaFin) {
             // Update cotizacion dates (source of truth for frontend)
             await prisma.cotizacion.update({
@@ -4338,7 +4872,7 @@ export class PropuestasController {
       if (descripcion !== undefined && descripcion !== anterior?.descripcion) addC('Descripción', anterior?.descripcion, descripcion);
       if (cliente_id !== undefined && cliente_id !== anterior?.cliente_id) addC('Cliente', anterior?.cliente_id, razon_social || cliente_id);
       if (nombre_campania !== undefined && nombre_campania !== cotAnterior?.nombre_campania) addC('Nombre de campaña', cotAnterior?.nombre_campania, nombre_campania);
-      if (year_inicio !== undefined || catorcena_inicio !== undefined || year_fin !== undefined || catorcena_fin !== undefined) addC('Período', '', 'modificado');
+      if (year_inicio !== undefined || catorcena_inicio !== undefined || year_fin !== undefined || catorcena_fin !== undefined) addC('Período', periodoAntes, periodoDespues || 'modificado');
 
       if (cambiosDetalle.length > 0) {
         await prisma.historial.create({
@@ -4444,6 +4978,8 @@ export class PropuestasController {
         articulo,
         descuento,
         grupo_rt_bf,
+        hora_inicio: horaInicioRaw,
+        hora_fin: horaFinRaw,
         aplicarAGrupo, // si true, propaga campos no-temporales a las demás caras con el mismo grupo_masivo_id
       } = req.body;
 
@@ -4468,6 +5004,15 @@ export class PropuestasController {
         return;
       }
 
+      // Candado Tráfico (server-side): Tráfico no puede modificar tarifa/costo/caras.
+      // Espejo de la regla del front; cierra el bypass por API directa.
+      const bloqTrafUpP = cambiosTarifaCostoProhibidos(userRol, { tarifa_publica, costo, caras }, currentCara);
+      if (bloqTrafUpP.length) {
+        logIntentoTrafico({ userId, userName }, caraId, bloqTrafUpP, { tarifa_publica, costo, caras }, currentCara);
+        res.status(403).json({ success: false, error: mensajeBloqueoTrafico(bloqTrafUpP) });
+        return;
+      }
+
       const { snapshotCaras, registrarCambiosCaras } = await import('../utils/historialCaras');
       const beforeSnap = await snapshotCaras([parseInt(caraId)]);
 
@@ -4477,13 +5022,20 @@ export class PropuestasController {
       // recalc cuando el usuario solo cambiaba NSE.
       const decimalEq = (a: unknown, b: unknown) =>
         parseFloat(String(a)).toFixed(2) === Number(b).toFixed(2);
+      const periodoCambioAuth = (
+        (inicio_periodo !== undefined && (!currentCara.inicio_periodo || new Date(inicio_periodo).getTime() !== new Date(currentCara.inicio_periodo).getTime())) ||
+        (fin_periodo !== undefined && (!currentCara.fin_periodo || new Date(fin_periodo).getTime() !== new Date(currentCara.fin_periodo).getTime()))
+      );
       const authFieldsChanged = (
         (caras !== undefined && parseInt(caras) !== currentCara.caras) ||
         (bonificacion !== undefined && !decimalEq(bonificacion, currentCara.bonificacion)) ||
         (tarifa_publica !== undefined && !decimalEq(tarifa_publica, currentCara.tarifa_publica)) ||
         (formato !== undefined && formato !== currentCara.formato) ||
         (tipo !== undefined && tipo !== currentCara.tipo) ||
-        (articulo !== undefined && articulo !== currentCara.articulo)
+        (articulo !== undefined && articulo !== currentCara.articulo) ||
+        // Cambio de periodo tambien debe recalcular autorizacion (ver fix equivalente
+        // en campanas.controller.ts). Feedback Jos 2026-10-06 campania 81633.
+        periodoCambioAuth
       );
 
       let autorizacion_dg = currentCara.autorizacion_dg || 'aprobado';
@@ -4515,7 +5067,8 @@ export class PropuestasController {
           bonificacion: bonificacionForAuth,
           costo: costo ? parseFloat(costo) : 0,
           tarifa_publica: tarifa_publica ? parseFloat(tarifa_publica) : 0,
-          articulo: articulo || null
+          articulo: articulo || null,
+          sap_database: await getSapDatabaseDePropuesta(parseInt(String(currentCara.idquote || '0'))),
         }, userId);
         // Direcciones Aprobadas: si ya estaba aprobada y costo/caras NO bajan, se
         // conserva la aprobación (sin nueva autorización). Valores efectivos:
@@ -4541,6 +5094,19 @@ export class PropuestasController {
       const effCcUp = caras_contraflujo !== undefined && caras_contraflujo !== null ? caras_contraflujo : currentCara.caras_contraflujo;
       const bonifOvUp = bonifCaraOverride(effArtUp, effCarasUp as any, effBonifUp as any, effCfUp as any, effCcUp as any);
 
+      // Invariante RT: caras == caras_flujo + caras_contraflujo (solo RT, no BF/CF/CT).
+      // Normaliza/valida ANTES de persistir; split-only que no suma el total → 400.
+      const rtInvUp = bonifOvUp ? null : rtCarasInvariante(effArtUp, { caras, caras_flujo, caras_contraflujo }, currentCara);
+      if (rtInvUp && rtInvUp.ok === false) {
+        res.status(400).json({ success: false, error: rtInvUp.error });
+        return;
+      }
+      // Valores finales de caras/split (BF/CF/CT → bonifOv; RT → invariante; si
+      // ninguno aplica, el valor crudo del payload o undefined para no tocar).
+      const finalCarasUp = bonifOvUp ? bonifOvUp.caras : (rtInvUp ? rtInvUp.caras : (caras !== undefined && caras !== null ? parseInt(caras) : undefined));
+      const finalCfUp = bonifOvUp ? bonifOvUp.caras_flujo : (rtInvUp ? rtInvUp.caras_flujo : (caras_flujo !== undefined && caras_flujo !== null ? parseInt(caras_flujo) : undefined));
+      const finalCcUp = bonifOvUp ? bonifOvUp.caras_contraflujo : (rtInvUp ? rtInvUp.caras_contraflujo : (caras_contraflujo !== undefined && caras_contraflujo !== null ? parseInt(caras_contraflujo) : undefined));
+
       // Cambio de periodo o de ARTÍCULO con reservas: liberar el circuito completo
       // (cara + pareja RT/BF) ANTES de reubicarlo/reasignarlo, en la misma
       // transacción que el update. El inventario reservado pertenece al artículo y
@@ -4551,6 +5117,20 @@ export class PropuestasController {
       );
       const articuloCambioUp = !!articulo && articulo !== currentCara.articulo;
       const motivoLiberacionUp = periodoCambioUp ? 'periodo' : 'artículo';
+
+      // Anclar periodo del sc a su catorcena al editar (evita re-inflar el sc). Ver anclarPeriodoCatorcena.
+      const _scPerUp = inicio_periodo
+        ? await anclarPeriodoCatorcena(prisma, currentCara.idquote, inicio_periodo, fin_periodo || inicio_periodo)
+        : null;
+
+      // Horario digital: undefined = no tocar; si la cara pasa a Tradicional se
+      // limpia (null); si es digital y viene valor, se normaliza a HH:MM.
+      const horaIniUp = tipo === 'Tradicional'
+        ? null
+        : (horaInicioRaw === undefined ? undefined : normalizaHoraHHMM(horaInicioRaw));
+      const horaFinUp = tipo === 'Tradicional'
+        ? null
+        : (horaFinRaw === undefined ? undefined : normalizaHoraHHMM(horaFinRaw));
 
       let updatedCara;
       let reservasLiberadasUp = 0;
@@ -4568,21 +5148,23 @@ export class PropuestasController {
               tipo,
               flujo,
               bonificacion: bonifOvUp ? bonifOvUp.bonificacion : (bonificacion !== undefined && bonificacion !== null ? parseFloat(bonificacion) : undefined),
-              caras: bonifOvUp ? bonifOvUp.caras : (caras !== undefined && caras !== null ? parseInt(caras) : undefined),
+              caras: finalCarasUp,
               nivel_socioeconomico,
               formato,
               costo: costo !== undefined && costo !== null ? parseFloat(costo) : undefined,
               tarifa_publica: tarifa_publica !== undefined && tarifa_publica !== null ? parseFloat(tarifa_publica) : undefined,
-              inicio_periodo: inicio_periodo ? new Date(inicio_periodo) : undefined,
-              fin_periodo: fin_periodo ? new Date(fin_periodo) : undefined,
-              caras_flujo: bonifOvUp ? bonifOvUp.caras_flujo : (caras_flujo !== undefined && caras_flujo !== null ? parseInt(caras_flujo) : undefined),
-              caras_contraflujo: bonifOvUp ? bonifOvUp.caras_contraflujo : (caras_contraflujo !== undefined && caras_contraflujo !== null ? parseInt(caras_contraflujo) : undefined),
+              inicio_periodo: _scPerUp ? _scPerUp.inicio : (inicio_periodo ? new Date(inicio_periodo) : undefined),
+              fin_periodo: _scPerUp ? _scPerUp.fin : (fin_periodo ? new Date(fin_periodo) : undefined),
+              caras_flujo: finalCfUp,
+              caras_contraflujo: finalCcUp,
               articulo,
               descuento: descuento !== undefined && descuento !== null ? parseFloat(descuento) : undefined,
               grupo_rt_bf: grupo_rt_bf !== undefined ? (grupo_rt_bf || null) : undefined,
               autorizacion_dg,
               autorizacion_dcm,
               cortesia: (articulo || '').toUpperCase().startsWith('CT') ? 1 : 0,
+              hora_inicio: horaIniUp,
+              hora_fin: horaFinUp,
             },
           });
         });
@@ -4687,13 +5269,13 @@ export class PropuestasController {
           addField('tipo', tipo);
           addField('flujo', flujo);
           addField('bonificacion', bonificacion !== undefined && bonificacion !== null ? parseFloat(bonificacion) : undefined);
-          addField('caras', caras !== undefined && caras !== null ? parseInt(caras) : undefined);
+          addField('caras', finalCarasUp);
           addField('nivel_socioeconomico', nivel_socioeconomico);
           addField('formato', formato);
           addField('costo', costo !== undefined && costo !== null ? parseFloat(costo) : undefined);
           addField('tarifa_publica', tarifa_publica !== undefined && tarifa_publica !== null ? parseFloat(tarifa_publica) : undefined);
-          addField('caras_flujo', caras_flujo !== undefined && caras_flujo !== null ? parseInt(caras_flujo) : undefined);
-          addField('caras_contraflujo', caras_contraflujo !== undefined && caras_contraflujo !== null ? parseInt(caras_contraflujo) : undefined);
+          addField('caras_flujo', finalCfUp);
+          addField('caras_contraflujo', finalCcUp);
           addField('articulo', articulo);
           addField('descuento', descuento !== undefined && descuento !== null ? parseFloat(descuento) : undefined);
           if (setParts.length > 0) {
@@ -4741,6 +5323,10 @@ export class PropuestasController {
         mensaje = `Circuito actualizado. ${totalPendientes} circuito(s) requieren autorización.`;
       }
 
+      // Versionado Vista Compartir: cambiar caras/bonificacion puede dejar el
+      // circuito en N/N sin tocar reservas.
+      await evaluarCompletadoSeguro(updatedCara?.idquote, { usuarioId: req.user?.userId, usuarioNombre: req.user?.nombre, origen: 'updateCara' });
+
       res.json({
         success: true,
         data: updatedCara,
@@ -4782,6 +5368,10 @@ export class PropuestasController {
         articulo,
         descuento,
         grupo_rt_bf: grupoRtBfCreate,
+        // Horario diario (solo circuitos DIGITALES): franja "HH:MM" que aplica a
+        // todos los dias del rango. Feature "Horario inicio/fin - Digital".
+        hora_inicio: horaInicioRaw,
+        hora_fin: horaFinRaw,
         // Direcciones/autorización: cuando el circuito se agrega DURANTE la edición
         // de una propuesta (modal), el front manda deferAuth=true para que la cara
         // se persista (necesita id para reservas) PERO no se dispare la autorización
@@ -4791,6 +5381,27 @@ export class PropuestasController {
         deferAuth: deferAuthRaw,
       } = req.body;
       const deferAuth = deferAuthRaw === true || deferAuthRaw === 'true';
+
+      // Bloqueo Ajuste Comercial: Tráfico no agrega circuitos mientras el asesor la tiene.
+      const bloqueoACCreateCara = await bloqueoAjusteComercialPropuesta(prisma, parseInt(id), req.user?.rol);
+      if (bloqueoACCreateCara) {
+        res.status(403).json({ success: false, error: bloqueoACCreateCara });
+        return;
+      }
+
+      // Guard: no agregar caras sobre propuesta ya pasada a ventas. Mismo motivo que
+      // createReservas más arriba (caso Oral B 30-oct-2026). Hay que agregar desde Campañas.
+      const propuestaStatus = await prisma.propuesta.findUnique({
+        where: { id: parseInt(id) },
+        select: { status: true },
+      });
+      if (propuestaStatus?.status === 'Aprobada' || propuestaStatus?.status === 'Pase a ventas') {
+        res.status(403).json({
+          success: false,
+          error: 'La propuesta ya pasó a ventas. Agrega los circuitos desde Campañas.',
+        });
+        return;
+      }
 
       // Validar fechas obligatorias.
       if (!inicio_periodo || !fin_periodo) {
@@ -4810,6 +5421,30 @@ export class PropuestasController {
           error: `El campo 'tipo' es obligatorio y debe ser 'Digital' o 'Tradicional' (recibido: ${tipo === undefined ? 'undefined' : `'${tipo}'`})`,
         });
         return;
+      }
+
+      // GUARD (caso 81357): una RT con bonificación SIEMPRE debe llevar su línea BF
+      // aparte (par grupo_rt_bf). Rechazar crear una RT con bonificación "embebida"
+      // (bonificacion>0 sin grupo_rt_bf): eso rompe el conteo de bonificadas y el
+      // posteo (la bonif queda como número dentro de la RT, sin línea ni inventario).
+      // No aplica a artículos que llevan la bonificación en sí mismos (BF/CF/CT) ni a
+      // los que no admiten bonif (IM/IN/ESP/ES-). Solo en ALTA — el update se deja
+      // libre para poder EDITAR caras legacy ya embebidas sin bloquearlas.
+      {
+        const artUpGuard = (articulo || '').toUpperCase();
+        const esArtBonifOSinBonif =
+          artUpGuard.startsWith('BF') || artUpGuard.startsWith('CF') ||
+          artUpGuard.startsWith('CT') || artUpGuard.startsWith('IM') ||
+          artUpGuard.startsWith('IN') || artUpGuard.startsWith('ESP') ||
+          artUpGuard.startsWith('ES-');
+        const bonifNumGuard = Number(bonificacion) || 0;
+        if (!esArtBonifOSinBonif && bonifNumGuard > 0 && !grupoRtBfCreate) {
+          res.status(400).json({
+            success: false,
+            error: 'Una renta con bonificación debe crear su línea BF aparte (grupo_rt_bf). No se permite la bonificación embebida en la RT.',
+          });
+          return;
+        }
       }
 
       // Bloqueo: no permitir AGREGAR un circuito nuevo si la propuesta ya tiene
@@ -4870,12 +5505,20 @@ export class PropuestasController {
         bonificacion: bonificacionForAuthCrP,
         costo: costo ? parseFloat(costo) : 0,
         tarifa_publica: tarifa_publica ? parseFloat(tarifa_publica) : 0,
-        articulo: articulo || null
+        articulo: articulo || null,
+        sap_database: await getSapDatabaseDePropuesta(parseInt(id)),
       }, userId);
 
       // BF/CF/CT: conteo total a bonificacion; caras/flujo/contra = 0
       // (split de bonificadas es front-only — corrige CT-DIG).
       const bonifOvCrP = bonifCaraOverride(articulo, caras, bonificacion, caras_flujo, caras_contraflujo);
+      // Anclar el periodo del sc a su catorcena real: sin esto una cara CATORCENA
+      // nace con `fin` inflado (fin de campaña) y el candado (getEspaciosBloqueados,
+      // por sc.inicio_periodo/fin_periodo) la ve ocupada en varias catorcenas.
+      // Mensual respeta el rango. Ver anclarPeriodoCatorcena.
+      const _scPer = inicio_periodo
+        ? await anclarPeriodoCatorcena(prisma, id, inicio_periodo, fin_periodo || inicio_periodo)
+        : { inicio: new Date(), fin: new Date() };
       const newCara = await prisma.solicitudCaras.create({
         data: {
           idquote: id, // Link to propuesta
@@ -4889,8 +5532,8 @@ export class PropuestasController {
           formato: formato || '',
           costo: costo ? parseFloat(costo) : 0,
           tarifa_publica: tarifa_publica ? parseFloat(tarifa_publica) : 0,
-          inicio_periodo: inicio_periodo ? new Date(inicio_periodo) : new Date(),
-          fin_periodo: fin_periodo ? new Date(fin_periodo) : new Date(),
+          inicio_periodo: _scPer.inicio,
+          fin_periodo: _scPer.fin,
           caras_flujo: bonifOvCrP ? bonifOvCrP.caras_flujo : (caras_flujo ? parseInt(caras_flujo) : 0),
           caras_contraflujo: bonifOvCrP ? bonifOvCrP.caras_contraflujo : (caras_contraflujo ? parseInt(caras_contraflujo) : 0),
           articulo,
@@ -4899,6 +5542,9 @@ export class PropuestasController {
           autorizacion_dg: estadoResult.autorizacion_dg,
           autorizacion_dcm: estadoResult.autorizacion_dcm,
           cortesia: (articulo || '').toUpperCase().startsWith('CT') ? 1 : 0,
+          // Horario solo para digital; en tradicional se guarda null (no aplica).
+          hora_inicio: tipo === 'Digital' ? normalizaHoraHHMM(horaInicioRaw) : null,
+          hora_fin: tipo === 'Digital' ? normalizaHoraHHMM(horaFinRaw) : null,
         },
       });
 
@@ -4948,6 +5594,10 @@ export class PropuestasController {
       const { registrarCaraNueva } = await import('../utils/historialCaras');
       await registrarCaraNueva(parseInt(id), 'propuesta', userName, newCara.id);
 
+      // Mantener solicitud.presupuesto sincronizado con la nueva suma real
+      // de caras (Jos 2026-11-10, ticket #516). Fire-and-forget.
+      void recalcularPresupuestoSolicitud(id);
+
       let mensaje = 'Circuito creado exitosamente';
       // Default vacío para la respuesta cuando se difiere la autorización (deferAuth).
       let autorizacion: { tienePendientes: boolean; pendientesDg: number[]; pendientesDcm: number[] } =
@@ -4994,6 +5644,9 @@ export class PropuestasController {
           mensaje = `Circuito creado. ${totalPendientes} circuito(s) requieren autorización.`;
         }
       }
+
+      // Versionado Vista Compartir (circuitos digitales se auto-reservan al crearse).
+      await evaluarCompletadoSeguro(id, { usuarioId: req.user?.userId, usuarioNombre: req.user?.nombre, origen: 'createCara' });
 
       res.json({
         success: true,
@@ -5042,7 +5695,53 @@ export class PropuestasController {
       // Snapshot antes de modificar para historial
       const { snapshotCaras, registrarCambiosCaras } = await import('../utils/historialCaras');
       const allCaraIds = carasToUpdate.map((item: { caraId: string | number }) => parseInt(String(item.caraId)));
+
+      // Candado Tráfico (server-side): si Tráfico intenta cambiar tarifa/costo/caras
+      // de CUALQUIER cara del batch, se rechaza TODO (nada se muta). Espejo del front.
+      if (esTrafico(userRol)) {
+        const actuales = await prisma.solicitudCaras.findMany({
+          where: { id: { in: allCaraIds } },
+          select: { id: true, tarifa_publica: true, costo: true, caras: true },
+        });
+        const mapActuales = new Map(actuales.map((c) => [c.id, c] as const));
+        for (const item of carasToUpdate) {
+          const cid = parseInt(String(item.caraId));
+          const bloq = cambiosTarifaCostoProhibidos(userRol, item.data, mapActuales.get(cid));
+          if (bloq.length) {
+            logIntentoTrafico({ userId, userName }, cid, bloq, item.data, mapActuales.get(cid));
+            res.status(403).json({ success: false, error: mensajeBloqueoTrafico(bloq) });
+            return;
+          }
+        }
+      }
+
+      // Invariante RT (caras == flujo+contra): pre-pass ANTES de mutar nada. Un
+      // cambio de split que no suma el total → 400 limpio (el catch general es 500).
+      // El resultado normalizado se reusa en el loop (rtInvByCara).
+      const rtInvByCara = new Map<number, { caras: number; caras_flujo: number; caras_contraflujo: number }>();
+      {
+        const actualesInv = await prisma.solicitudCaras.findMany({
+          where: { id: { in: allCaraIds } },
+          select: { id: true, articulo: true, caras: true, caras_flujo: true, caras_contraflujo: true },
+        });
+        const mapInv = new Map(actualesInv.map((c) => [c.id, c] as const));
+        for (const item of carasToUpdate) {
+          const cid = parseInt(String(item.caraId));
+          const cur = mapInv.get(cid);
+          const artEffInv = item.data.articulo ?? cur?.articulo;
+          const inv = rtCarasInvariante(artEffInv, item.data, cur);
+          if (inv && inv.ok === false) {
+            res.status(400).json({ success: false, error: `Circuito ${cid}: ${inv.error}` });
+            return;
+          }
+          if (inv && inv.ok) rtInvByCara.set(cid, { caras: inv.caras, caras_flujo: inv.caras_flujo, caras_contraflujo: inv.caras_contraflujo });
+        }
+      }
+
       const beforeSnap = await snapshotCaras(allCaraIds);
+
+      // sap_database del origen (una sola vez): el tabulador UDC evalúa distinto.
+      const sapDbAuthBulkP = await getSapDatabaseDePropuesta(parseInt(id));
 
       // Pre-compute BF bonif map from batch for RT auth evaluation
       const bfBonifByGrupoP: Record<number, number> = {};
@@ -5095,7 +5794,9 @@ export class PropuestasController {
             (data.tarifa_publica !== undefined && !decimalEqP(data.tarifa_publica, currentCara.tarifa_publica)) ||
             (data.formato !== undefined && data.formato !== currentCara.formato) ||
             (data.tipo !== undefined && data.tipo !== currentCara.tipo) ||
-            (data.articulo !== undefined && data.articulo !== currentCara.articulo)
+            (data.articulo !== undefined && data.articulo !== currentCara.articulo) ||
+            // Cambio de periodo tambien recalcula autorizacion. Feedback Jos 2026-10-06 campania 81633.
+            periodoCambioP
           );
 
           let autorizacion_dg = currentCara?.autorizacion_dg || 'aprobado';
@@ -5131,7 +5832,8 @@ export class PropuestasController {
               bonificacion: bonificacionForAuthP,
               costo: data.costo ? parseFloat(data.costo) : 0,
               tarifa_publica: data.tarifa_publica ? parseFloat(data.tarifa_publica) : 0,
-              articulo: data.articulo || null
+              articulo: data.articulo || null,
+              sap_database: sapDbAuthBulkP,
             }, userId);
             // Direcciones Aprobadas: conservar aprobación si costo/caras no bajan.
             const effCostoBkAuth = data.costo !== undefined && data.costo !== null ? parseFloat(data.costo) : Number(currentCara?.costo || 0);
@@ -5152,6 +5854,22 @@ export class PropuestasController {
           const effCfBk = data.caras_flujo !== undefined && data.caras_flujo !== null ? data.caras_flujo : currentCara?.caras_flujo;
           const effCcBk = data.caras_contraflujo !== undefined && data.caras_contraflujo !== null ? data.caras_contraflujo : currentCara?.caras_contraflujo;
           const bonifOvBk = bonifCaraOverride(effArtBk, effCarasBk as any, effBonifBk as any, effCfBk as any, effCcBk as any);
+          // Invariante RT ya validado/normalizado en el pre-pass.
+          const rtInvBk = bonifOvBk ? undefined : rtInvByCara.get(parseInt(caraId));
+
+          // Anclar periodo del sc a su catorcena (bulk). Ver anclarPeriodoCatorcena.
+          const _scPerBk = data.inicio_periodo
+            ? await anclarPeriodoCatorcena(prisma, currentCara?.idquote, data.inicio_periodo, data.fin_periodo || data.inicio_periodo)
+            : null;
+
+          // Horario digital (bulk): undefined = no tocar; Tradicional limpia a null.
+          const effTipoBk = data.tipo ?? currentCara?.tipo;
+          const horaIniBk = effTipoBk === 'Tradicional'
+            ? null
+            : (data.hora_inicio === undefined ? undefined : normalizaHoraHHMM(data.hora_inicio));
+          const horaFinBk = effTipoBk === 'Tradicional'
+            ? null
+            : (data.hora_fin === undefined ? undefined : normalizaHoraHHMM(data.hora_fin));
 
           const updatedCara = await tx.solicitudCaras.update({
             where: { id: parseInt(caraId) },
@@ -5161,21 +5879,23 @@ export class PropuestasController {
               tipo: data.tipo,
               flujo: data.flujo,
               bonificacion: bonifOvBk ? bonifOvBk.bonificacion : (data.bonificacion !== undefined && data.bonificacion !== null ? parseFloat(data.bonificacion) : undefined),
-              caras: bonifOvBk ? bonifOvBk.caras : (data.caras !== undefined && data.caras !== null ? parseInt(data.caras) : undefined),
+              caras: bonifOvBk ? bonifOvBk.caras : (rtInvBk ? rtInvBk.caras : (data.caras !== undefined && data.caras !== null ? parseInt(data.caras) : undefined)),
               nivel_socioeconomico: data.nivel_socioeconomico,
               formato: data.formato,
               costo: data.costo !== undefined && data.costo !== null ? parseFloat(data.costo) : undefined,
               tarifa_publica: data.tarifa_publica !== undefined && data.tarifa_publica !== null ? parseFloat(data.tarifa_publica) : undefined,
-              inicio_periodo: data.inicio_periodo ? new Date(data.inicio_periodo) : undefined,
-              fin_periodo: data.fin_periodo ? new Date(data.fin_periodo) : undefined,
-              caras_flujo: bonifOvBk ? bonifOvBk.caras_flujo : (data.caras_flujo !== undefined && data.caras_flujo !== null ? parseInt(data.caras_flujo) : undefined),
-              caras_contraflujo: bonifOvBk ? bonifOvBk.caras_contraflujo : (data.caras_contraflujo !== undefined && data.caras_contraflujo !== null ? parseInt(data.caras_contraflujo) : undefined),
+              inicio_periodo: _scPerBk ? _scPerBk.inicio : (data.inicio_periodo ? new Date(data.inicio_periodo) : undefined),
+              fin_periodo: _scPerBk ? _scPerBk.fin : (data.fin_periodo ? new Date(data.fin_periodo) : undefined),
+              caras_flujo: bonifOvBk ? bonifOvBk.caras_flujo : (rtInvBk ? rtInvBk.caras_flujo : (data.caras_flujo !== undefined && data.caras_flujo !== null ? parseInt(data.caras_flujo) : undefined)),
+              caras_contraflujo: bonifOvBk ? bonifOvBk.caras_contraflujo : (rtInvBk ? rtInvBk.caras_contraflujo : (data.caras_contraflujo !== undefined && data.caras_contraflujo !== null ? parseInt(data.caras_contraflujo) : undefined)),
               articulo: data.articulo,
               descuento: data.descuento !== undefined && data.descuento !== null ? parseFloat(data.descuento) : undefined,
               grupo_rt_bf: data.grupo_rt_bf !== undefined ? (data.grupo_rt_bf || null) : undefined,
               autorizacion_dg,
               autorizacion_dcm,
               cortesia: (data.articulo || '').toUpperCase().startsWith('CT') ? 1 : 0,
+              hora_inicio: horaIniBk,
+              hora_fin: horaFinBk,
             },
           });
 
@@ -5215,6 +5935,11 @@ export class PropuestasController {
 
       // Registrar cambios en historial
       await registrarCambiosCaras(parseInt(id as string), 'propuesta', userName, beforeSnap, allCaraIds);
+
+      // bulkUpdate puede haber cambiado costos → recalcular solicitud.presupuesto
+      // (Jos 2026-11-10, ticket #516). El idquote de las caras es el id de la
+      // propuesta, que coincide con el id de la solicitud en QEB.
+      void recalcularPresupuestoSolicitud(id as string);
 
       // Historial: reservas liberadas por cambio de periodo y/o de artículo
       if (totalReservasLiberadas > 0) {
@@ -5272,6 +5997,9 @@ export class PropuestasController {
 
       console.log(`[bulkUpdateCaras] Done. ${updatedCaras.length} updated, pendientes: ${autorizacion.tienePendientes}`);
 
+      // Versionado Vista Compartir.
+      await evaluarCompletadoSeguro(id, { usuarioId: req.user?.userId, usuarioNombre: req.user?.nombre, origen: 'bulkUpdateCaras' });
+
       res.json({
         success: true,
         data: updatedCaras,
@@ -5297,6 +6025,14 @@ export class PropuestasController {
       const userName = req.user?.nombre || 'Usuario';
       const id = parseInt(caraId);
       const eliminarGrupo = req.query.eliminarGrupo === 'true' || req.body?.eliminarGrupo === true;
+
+      // Bloqueo Ajuste Comercial: Tráfico no elimina circuitos mientras el asesor
+      // la tiene. OJO: aquí `id` es la CARA — la propuesta viene en req.params.id.
+      const bloqueoACDelCara = await bloqueoAjusteComercialPropuesta(prisma, parseInt(req.params.id), req.user?.rol);
+      if (bloqueoACDelCara) {
+        res.status(403).json({ success: false, error: bloqueoACDelCara });
+        return;
+      }
 
       // Si eliminarGrupo: borra todas las caras con el mismo grupo_masivo_id (RT y BF)
       let idsToDelete: number[] = [id];
@@ -5340,6 +6076,12 @@ export class PropuestasController {
           extras: { caras_eliminadas: carasSnapshot, eliminarGrupo },
         });
       }
+
+      // Recalcular solicitud.presupuesto para las solicitudes afectadas
+      // (Jos 2026-11-10, ticket #516). Puede haber caras de varias
+      // propuestas/solicitudes en una misma llamada, así que usamos la
+      // variante bulk sobre los idquote únicos del snapshot.
+      void recalcularPresupuestoMultiple(carasSnapshot.map(c => c.idquote));
 
       res.json({ success: true, eliminadas: idsToDelete.length });
     } catch (error) {

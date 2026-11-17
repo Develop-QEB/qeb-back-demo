@@ -24,6 +24,14 @@ const FULL_VISIBILITY_ROLES = [
   'Gerente Comercial Vía Pública',
   'Gerente Comercial Plazas',
   'Jefe de BI',
+  // Nuevo rol (2026-10-14): mismos permisos que Director General Adjunto —
+  // visibilidad total, sin aprobar autorizaciones. Area admin: Comercial.
+  'Director Comercial General',
+  // Nuevo rol (2026-10-23, Matriz Roles QEB): Director de Mercadotecnia.
+  // Perfil mixto — visibilidad total (como un director) + actividades de
+  // trafico (asignacion de inventario, descargas ODM/versionario). Area
+  // admin: Direccion de Mercadotecnia.
+  'Director de Mercadotecnia',
   // TI y Mejora Continua: admin completo
   'Gerente de TI',
   'Especialista de TI',
@@ -45,11 +53,58 @@ export function hasFullVisibility(rol: string): boolean {
 }
 
 /**
+ * Roles que ven el Historial de Acciones COMPLETO (todas las entradas de
+ * todos los usuarios). El resto de los roles entra al modulo pero solo ve lo
+ * que hizo o aquello en lo que participa.
+ *
+ * Es una lista propia y NO FULL_VISIBILITY_ROLES, aunque se parezcan: aquella
+ * gobierna Solicitudes/Propuestas/Campañas en todo el sistema y meter ahi a
+ * los Gerentes Comerciales les cambiaria la visibilidad de esos tres modulos,
+ * que no es lo que se pidio. Definicion (2026-10-21): direcciones, gerencias
+ * comerciales, administracion y TI.
+ */
+const HISTORIAL_FULL_ROLES = [
+  // Direcciones
+  'Director General',
+  'Director General Adjunto',
+  'Director Comercial',
+  'Director Comercial General',
+  'Director Comercial Aeropuerto',
+  'Director Desarrollo de Nuevos Negocios',
+  'Director de Operaciones',
+  'Director de Desarrollo Digital',
+  // Gerencias comerciales
+  'Gerente Comercial',
+  'Gerente Comercial Aeropuerto',
+  'Gerente Comercial Vía Pública',
+  'Gerente Comercial Plazas',
+  // Administracion y TI
+  'Administrador',
+  'DEV',
+  'Gerente de TI',
+  'Especialista de TI',
+  'Analista de TI',
+];
+
+export function tieneHistorialCompleto(rol?: string | null): boolean {
+  // rolEnLista normaliza acentos/espacios/mayusculas: 'Gerente Comercial Vía
+  // Pública' debe coincidir aunque el token lo traiga sin acentos.
+  return rolEnLista(rol, HISTORIAL_FULL_ROLES);
+}
+
+/** Para exponer la lista al front sin duplicarla. */
+export const rolesHistorialCompleto = (): string[] => [...HISTORIAL_FULL_ROLES];
+
+/**
  * Roles con visibilidad expandida por equipo: ven sus registros + los de miembros de su red de trabajo.
  */
 const TEAM_VISIBILITY_ROLES = [
   'Asesor Analista',
   'Analista de Servicio al Cliente',
+  // [#265] Nuevos roles con mismo perfil que Analista de Servicio al Cliente.
+  // Matriz Roles QEB 2026-10-09.
+  'Supervisor de Call Center',
+  'Tecnico en Programacion Digital y WIFI',
 ];
 
 export function hasTeamVisibility(rol: string): boolean {
@@ -71,6 +126,184 @@ export const ROLES_ASESOR_COMERCIAL = [
 
 export function esAsesorComercial(rol?: string | null): boolean {
   return !!rol && ROLES_ASESOR_COMERCIAL.includes(rol);
+}
+
+/**
+ * Tráfico (cualquier variante del rol) NO puede editar tarifa ni costo de las
+ * caras. Espejo EXACTO de la regla del front
+ * (front/src/lib/permissions.ts: `esTrafico = /trafico/i.test(role)`,
+ * `canEditTarifaCaras = ... && !esTrafico`). El front ya lo bloquea en la UI;
+ * estos helpers cierran el bypass por API directa / sesión o caché vieja.
+ * Caso real: propuesta 70508, Mónica (Tráfico) bajó la tarifa 33%.
+ */
+export const esTrafico = (rol?: string | null): boolean => /trafico/i.test(String(rol || ''));
+
+// toFixed(2) para comparar decimales sin falsos positivos por precisión float
+// (mismo criterio que decimalEq/decimalEqC en los controllers).
+const dec2Tarifa = (v: unknown): string => {
+  const n = Number.parseFloat(String(v ?? ''));
+  return Number.isNaN(n) ? '' : n.toFixed(2);
+};
+
+// Comparación entera para `caras` (entero puro; NaN==NaN se trata como igual
+// para no falsear un cambio cuando el payload no trae el campo).
+const intEqCaras = (a: unknown, b: unknown): boolean => {
+  const na = Number.parseInt(String(a ?? ''), 10);
+  const nb = Number.parseInt(String(b ?? ''), 10);
+  if (Number.isNaN(na) && Number.isNaN(nb)) return true;
+  return na === nb;
+};
+
+/**
+ * Devuelve los campos (`tarifa_publica`/`costo`/`caras`) que el request intenta
+ * CAMBIAR respecto al valor actual de la cara en BD. Vacío = permitido (no es
+ * Tráfico, o el valor no cambia). Solo evalúa campos presentes en el payload.
+ *
+ * `caras` se agregó (2026-10-13, caso 81891/sc 20791): Mónica (Tráfico) guardó
+ * un cambio de NSE y el front recalculó caras 150→50 (dato chueco) disparando
+ * una re-autorización DCM indebida. Tráfico tampoco puede mover el número de
+ * caras de un circuito.
+ */
+export function cambiosTarifaCostoProhibidos(
+  rol: string | null | undefined,
+  data: { tarifa_publica?: unknown; costo?: unknown; caras?: unknown } | null | undefined,
+  actual: { tarifa_publica?: unknown; costo?: unknown; caras?: unknown } | null | undefined
+): string[] {
+  if (!esTrafico(rol) || !data || !actual) return [];
+  const changed: string[] = [];
+  if (data.tarifa_publica !== undefined && dec2Tarifa(data.tarifa_publica) !== dec2Tarifa(actual.tarifa_publica)) {
+    changed.push('tarifa_publica');
+  }
+  if (data.costo !== undefined && dec2Tarifa(data.costo) !== dec2Tarifa(actual.costo)) {
+    changed.push('costo');
+  }
+  if (data.caras !== undefined && !intEqCaras(data.caras, actual.caras)) {
+    changed.push('caras');
+  }
+  return changed;
+}
+
+/** Mensaje 403 legible a partir de los campos bloqueados. */
+export function mensajeBloqueoTrafico(campos: string[]): string {
+  const label = (c: string) => (c === 'tarifa_publica' ? 'tarifa' : c === 'costo' ? 'costo' : c === 'caras' ? 'número de caras' : c);
+  return `Tráfico no puede modificar ${campos.map(label).join(' ni ')} de los circuitos.`;
+}
+
+/** Log de auditoría del intento bloqueado (usuario + cara + valores). */
+export function logIntentoTrafico(
+  ctx: { userId?: number | string | null; userName?: string | null },
+  caraId: number | string,
+  campos: string[],
+  data: { tarifa_publica?: unknown; costo?: unknown; caras?: unknown },
+  actual: { tarifa_publica?: unknown; costo?: unknown; caras?: unknown } | null | undefined
+): void {
+  console.warn(
+    `[traficoGuard] BLOQUEADO: ${ctx.userName || '?'} (id ${ctx.userId ?? '?'}, Tráfico) intentó cambiar ` +
+    `${campos.join('/')} de la cara ${caraId} | ` +
+    `tarifa_publica ${String(actual?.tarifa_publica)}→${String(data.tarifa_publica)} · ` +
+    `costo ${String(actual?.costo)}→${String(data.costo)} · ` +
+    `caras ${String(actual?.caras)}→${String(data.caras)}`
+  );
+}
+
+/**
+ * Compara roles sin depender de acentos ni de mayúsculas.
+ *
+ * Por qué hace falta: los `user_role` de la BD no están normalizados y las dos
+ * bases difieren entre sí. Ejemplo real (2026-09-17): el coordinador de
+ * facturación está guardado como 'Coordinador de Facturacion y Cobranza' en
+ * PROD y 'Coordinador de Facturación y Cobranza' en PRUEBAS.
+ *
+ * Y el efecto era difícil de diagnosticar: MySQL compara con colación
+ * accent-insensitive, así que un `user_role: { in: [...] }` SÍ encontraba al
+ * usuario y le creaba la tarea, pero el chequeo en JS (`includes`/`Set.has`)
+ * es byte-exacto y le devolvía 403 al intentar actuar. Recibía la tarea y no
+ * podía atenderla.
+ *
+ * Usa `rolEnLista()` para cualquier guard de rol nuevo en vez de comparar
+ * strings directo.
+ */
+export function normalizarRol(rol?: string | null): string {
+  return (rol || '')
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '') // quita diacríticos
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+export function rolEnLista(rol: string | null | undefined, lista: readonly string[]): boolean {
+  if (!rol) return false;
+  const objetivo = normalizarRol(rol);
+  if (!objetivo) return false;
+  return lista.some(r => normalizarRol(r) === objetivo);
+}
+
+/**
+ * Bloqueo "Ajuste Comercial" — espejo del bloqueo de Ajuste CTO.
+ *
+ * Cuando una propuesta/campaña está en "Ajuste Comercial" el balón está del
+ * lado del asesor comercial: Tráfico y los demás roles NO pueden reservar ni
+ * eliminar inventario hasta que el asesor la regrese a "Ajuste Cto-Cliente" o
+ * "Ajuste Inventario".
+ *
+ * Por qué vive en el servidor y no solo en la UI (feedback 2026-09-17, Jos):
+ * el front congela el estatus al abrir el modal, así que si Tráfico ya está
+ * dentro del buscador de formatos y el asesor cambia el estatus en ese momento,
+ * la pantalla sigue creyendo el estatus viejo y dejaba reservar. El guard de
+ * servidor es el único que corta ese caso — y devuelve el mensaje que la UI
+ * le muestra a Tráfico.
+ */
+export const ESTATUS_AJUSTE_COMERCIAL = 'Ajuste Comercial';
+
+// Ojo con los strings: el estatus de CTO se escribe distinto en cada módulo —
+// 'Ajuste Cto-Cliente' en propuestas y 'Ajuste CTO Cliente' en campañas. Y
+// 'Ajuste Inventario' solo existe en propuestas.
+export function mensajeBloqueoAjusteComercial(entidad: 'propuesta' | 'campaña'): string {
+  const regreso = entidad === 'propuesta'
+    ? '"Ajuste Cto-Cliente" o "Ajuste Inventario"'
+    : '"Ajuste CTO Cliente"';
+  const sujeto = entidad === 'propuesta' ? 'La propuesta' : 'La campaña';
+  return `${sujeto} se cambió a "Ajuste Comercial": la tiene el asesor comercial para revisión. `
+    + `No puedes reservar ni eliminar inventario hasta que te la regresen a ${regreso}.`;
+}
+
+/**
+ * Devuelve el mensaje de bloqueo si el usuario NO puede tocar el inventario de
+ * la propuesta por estar en Ajuste Comercial, o `null` si puede continuar.
+ */
+export async function bloqueoAjusteComercialPropuesta(
+  prisma: PrismaClient,
+  propuestaId: number,
+  rol?: string | null
+): Promise<string | null> {
+  if (!Number.isFinite(propuestaId)) return null;
+  if (esAsesorComercial(rol)) return null;
+  const propuesta = await prisma.propuesta.findUnique({
+    where: { id: propuestaId },
+    select: { status: true },
+  });
+  if (propuesta?.status !== ESTATUS_AJUSTE_COMERCIAL) return null;
+  return mensajeBloqueoAjusteComercial('propuesta');
+}
+
+/**
+ * Igual que el anterior pero para campañas. En campañas el estatus vive en
+ * `campania.status` y el de CTO se escribe 'Ajuste CTO Cliente'.
+ */
+export async function bloqueoAjusteComercialCampana(
+  prisma: PrismaClient,
+  campanaId: number,
+  rol?: string | null
+): Promise<string | null> {
+  if (!Number.isFinite(campanaId)) return null;
+  if (esAsesorComercial(rol)) return null;
+  const campana = await prisma.campania.findUnique({
+    where: { id: campanaId },
+    select: { status: true },
+  });
+  if (campana?.status !== ESTATUS_AJUSTE_COMERCIAL) return null;
+  return mensajeBloqueoAjusteComercial('campaña');
 }
 
 /**
@@ -117,7 +350,6 @@ const TAREA_TIPOS_INFORMATIVOS = [
   'Autorización DG',
   'Autorización DCM',
   'Filtro Autorización DG',
-  'Filtro Autorización DCM',
   'Notificación',
 ];
 
@@ -173,6 +405,36 @@ export async function getVisibleCampanaIds(
 
   const ids = rows.map(r => Number(r.id));
   cache.set(cacheKey, ids, 2 * 60 * 1000); // 2 min
+  return ids;
+}
+
+/**
+ * Pre-computa los IDs de SOLICITUDES visibles para un usuario (cacheado 2 min).
+ * Mismo criterio que las otras dos: creador o asignado. Hacia falta para que
+ * el Historial pueda acotar la etapa Solicitud por participacion — las otras
+ * dos funciones devuelven ids de campaña y de propuesta, que viven en otro
+ * espacio de numeracion.
+ */
+export async function getVisibleSolicitudIds(
+  prisma: PrismaClient,
+  userId: number,
+  teamIds?: number[]
+): Promise<number[]> {
+  const cacheKey = `visible_solicitudes:${userId}`;
+  const cached = cache.get<number[]>(cacheKey);
+  if (cached) return cached;
+
+  const allUserIds = teamIds || [userId];
+  const placeholders = allUserIds.map(() => '?').join(',');
+
+  const rows = await prisma.$queryRawUnsafe<{ id: number }[]>(`
+    SELECT id FROM solicitud
+    WHERE usuario_id IN (${placeholders})
+       OR FIND_IN_SET(?, REPLACE(IFNULL(id_asignado, ''), ' ', '')) > 0
+  `, ...allUserIds, String(userId));
+
+  const ids = rows.map(r => Number(r.id));
+  cache.set(cacheKey, ids, 2 * 60 * 1000);
   return ids;
 }
 

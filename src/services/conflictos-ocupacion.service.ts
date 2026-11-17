@@ -13,12 +13,44 @@
 //                cara. Error de armado; se limpia dejando una (la de APS si
 //                existe; si no, la más antigua).
 //
-// Solo cuentan reservas FIRMES (Vendido/Vendido bonificado/Con Arte/Sin Arte).
-// Las tentativas de propuestas (Reservado/Bonificado) se encimen o no, son
-// flujo normal: quedan totalmente fuera de este detector.
+// QUE CUENTA COMO OCUPACION (misma regla que getEspaciosBloqueados /
+// createReservaConLock en inventario-bloqueo.service.ts — si cambia alla, cambia aca):
 //
-// Los Digitales se excluyen: tienen varios espacios y varias reservas
-// simultáneas son su comportamiento normal, no un conflicto.
+//   ESTATUS FIRME    Vendido · Vendido bonificado  (+ 'Con Arte' / 'Sin Arte')
+//                    = VENTA. Ocupa la cara y bloquea a todos. Es lo unico que
+//                    cuenta este detector.
+//                    DEUDA TECNICA: 'Con Arte'/'Sin Arte' NO son estados de
+//                    ocupacion, son estado del ARTE que se colo en la columna
+//                    estatus. Son ventas: su venta real vive en
+//                    `estatus_original` (Vendido / Vendido bonificado) y el
+//                    estado del arte en `arte_aprobado`. Se siguen contando como
+//                    venta (lo son), pero la fase 3 devuelve las dos cosas por
+//                    separado para que la UI no mezcle ocupacion con gestor de
+//                    artes. Cuando se limpie la columna estatus, esto se cae solo.
+//   ESTATUS TENTATIVO  Reservado · Bonificado
+//                    = HOLD de propuesta. NO ocupa y NO bloquea: varias
+//                    propuestas pueden apartar la misma cara a proposito y el
+//                    ganador se resuelve al vender. Nunca es conflicto...
+//                    SALVO cuando el hold pertenece a una propuesta que YA PASO
+//                    A VENTAS (ya es campaña). Caso ORAL B 82120 (2026-10-30):
+//                    116 reservas se cargaron desde el modal de propuesta
+//                    despues del pase a ventas y quedaron 'Reservado' dentro de
+//                    la campaña; no bloqueaban, 14 campañas vendieron encima y
+//                    el guard del bug 81279 (no desplazar holds de propuestas
+//                    vendidas) las dejo vivas: doble venta sin aviso. Un hold
+//                    de campaña se cuenta aqui como OCUPACION (es una venta que
+//                    nunca se marco), la celda sale como CHOQUE con la bandera
+//                    `tentativas_campania` y NUNCA se auto-limpia.
+//   ARTICULO IM-     Impresion. Es produccion, no renta de la cara: no ocupa el
+//                    espacio fisico, asi que se excluye aunque este vendida.
+//                    Sin esto, una campaña con renta RT + impresion IM sobre la
+//                    misma cara y catorcena aparecia como 'duplicado' y el boton
+//                    de limpieza se llevaba una de las dos.
+//   DIGITAL          Excluido: varios espacios y varias reservas simultaneas son
+//                    su comportamiento normal.
+//
+// Todo lo demas (reservas borradas, estatus 'eliminada') queda fuera por el
+// filtro de deleted_at.
 
 import prisma from '../utils/prisma';
 
@@ -33,12 +65,82 @@ import prisma from '../utils/prisma';
 // masivos y arriesgaba auto-limpiar reservas legitimas de propuestas.
 const ESTATUS_FIRME_CONF = ['Vendido', 'Vendido bonificado', 'Con Arte', 'Sin Arte'];
 const FIRME_SQL = ESTATUS_FIRME_CONF.map(e => `'${e}'`).join(',');
+
+// "La propuesta del circuito `sc` ya paso a ventas (ya es campaña)". Mismo
+// criterio que el guard del bug 81279 en inventario-bloqueo.service.ts: la sola
+// fila en campania NO sirve (nace junto con la cotizacion); lo que marca la
+// venta es fecha_aprobacion o status Aprobada/Pase a ventas.
+const PROPUESTA_VENDIDA_SQL = `EXISTS (
+         SELECT 1 FROM campania camv
+           INNER JOIN cotizacion cotv ON cotv.id = camv.cotizacion_id
+           INNER JOIN propuesta pv ON pv.id = cotv.id_propuesta
+          WHERE cotv.id_propuesta = CAST(sc.idquote AS UNSIGNED)
+            AND (camv.fecha_aprobacion IS NOT NULL OR pv.status IN ('Aprobada', 'Pase a ventas')))`;
+// Hold tentativo que vive dentro de una campaña ya vendida (caso ORAL B).
+const TENTATIVA_EN_CAMPANIA_SQL = `(rsv.estatus IN ('Reservado','Bonificado') AND ${PROPUESTA_VENDIDA_SQL})`;
+// Lo que OCUPA la cara para este detector: venta firme, o hold de campaña.
+const OCUPA_SQL = `(rsv.estatus IN (${FIRME_SQL}) OR ${TENTATIVA_EN_CAMPANIA_SQL})`;
+
+// Solo documental: los estatus que NO cuentan aqui. Se exporta para que la UI
+// pueda explicar la particion sin re-declararla.
+export const ESTATUS_TENTATIVO_CONF = ['Reservado', 'Bonificado'];
+const TENTATIVO_SQL = ESTATUS_TENTATIVO_CONF.map(e => `'${e}'`).join(',');
+
+// Artículos que NO ocupan la cara: impresion (IM-). Mismo criterio que
+// getEspaciosBloqueados. Se aplica en las 3 fases y en el limpiador.
+const NO_OCUPA_ARTICULO_SQL = `(sc.articulo IS NULL OR sc.articulo NOT LIKE 'IM-%')`;
 import { logHistorial } from '../utils/historial';
 import { emitToAll, emitToCampana, emitToPropuesta, SOCKET_EVENTS } from '../config/socket';
 
 export interface CatorcenaRef {
   numero: number;
   anio: number;
+}
+
+/**
+ * Una reserva concreta de las que forman el conflicto: que estatus tiene, de que
+ * artículo es y DONDE vive (campaña o propuesta, circuito, espacio fisico y
+ * periodo). Es lo que la auditoria muestra al expandir la celda.
+ */
+export interface ReservaEnCelda {
+  reserva_id: number;
+  /** Estatus crudo de la columna `reservas.estatus` (puede traer Con/Sin Arte). */
+  estatus: string;
+  /** La VENTA real: `estatus_original`. Es lo que importa para ocupacion. */
+  estatus_original: string | null;
+  /** Estado del arte (`arte_aprobado`). No tiene nada que ver con la ocupacion. */
+  arte_aprobado: string | null;
+  /** true si la reserva ya tiene archivo de arte cargado. */
+  tiene_arte: boolean;
+  /** Artículo del circuito (RT-…, BF-…, CT-…). */
+  articulo: string | null;
+  aps: number | null;
+  /** true = el APS ya se posteo a SAP (aparece en campania.posted_aps). */
+  posted: boolean;
+  campana_id: number | null;
+  campana_nombre: string | null;
+  /** idquote de la propuesta dueña del circuito. */
+  propuesta_id: number | null;
+  /** solicitudCaras.id — el circuito exacto donde vive la reserva. */
+  solicitud_cara_id: number;
+  /** espacio_inventario.id — la pieza fisica reservada. */
+  espacio_id: number;
+  inicio_periodo: string | null;
+  fin_periodo: string | null;
+  /** `reservas.fecha_reserva` (YYYY-MM-DD): cuándo se apartó/vendió la pieza. */
+  fecha_reserva: string | null;
+  /**
+   * true = apartado TENTATIVO de propuesta (Reservado/Bonificado).
+   * Solo lo llena `detectarApartadosSobreVenta`; en la auditoría de ventas
+   * firmes todas las reservas son firmes y viene `false`.
+   */
+  es_apartado?: boolean;
+  /**
+   * true = reserva tentativa (Reservado/Bonificado) que vive dentro de una
+   * propuesta YA VENDIDA (campaña). Es una venta que nunca se marco como tal:
+   * ocupa para este detector, y la celda no se auto-limpia (caso ORAL B 82120).
+   */
+  tentativa_en_campania?: boolean;
 }
 
 export interface CeldaConflicto {
@@ -58,6 +160,18 @@ export interface CeldaConflicto {
   campanas: { id: number; nombre: string }[];
   /** Propuestas (idquote) con reservas sin campaña en la celda. */
   propuestas: number[];
+  /** Detalle de las reservas que forman el conflicto (fase 3). */
+  reservas: ReservaEnCelda[];
+  /** Solo en apartados-sobre-venta: cuántas reservas firmes hay en la celda. */
+  firmes?: number;
+  /** Solo en apartados-sobre-venta: cuántos apartados tentativos hay encima. */
+  apartados?: number;
+  /**
+   * Reservas tentativas de una campaña ya vendida en la celda (ver
+   * ReservaEnCelda.tentativa_en_campania). > 0 = DOBLE VENTA silenciosa:
+   * revision manual, nunca limpieza automatica.
+   */
+  tentativas_campania?: number;
 }
 
 /** Roles que reciben el aviso. Lista corta a propósito: el módulo de
@@ -165,7 +279,8 @@ export async function detectarConflictos(
        INNER JOIN catorcenas cat    ON sc.inicio_periodo BETWEEN cat.fecha_inicio AND cat.fecha_fin
        INNER JOIN inventarios i     ON i.id = ei.inventario_id
      WHERE rsv.deleted_at IS NULL
-       AND rsv.estatus IN (${FIRME_SQL})
+       AND ${OCUPA_SQL}
+       AND ${NO_OCUPA_ARTICULO_SQL}
        AND (i.tradicional_digital IS NULL OR i.tradicional_digital <> 'Digital')
        AND sc.inicio_periodo BETWEEN ? AND ?
        AND (cat.año, cat.numero_catorcena) IN (${phCat})
@@ -209,7 +324,8 @@ export async function detectarConflictos(
        LEFT JOIN cotizacion ct ON sc.idquote = CAST(ct.id_propuesta AS CHAR) COLLATE utf8mb4_unicode_ci
        LEFT JOIN campania cm ON cm.cotizacion_id = ct.id
      WHERE rsv.deleted_at IS NULL
-       AND rsv.estatus IN (${FIRME_SQL})
+       AND ${OCUPA_SQL}
+       AND ${NO_OCUPA_ARTICULO_SQL}
        AND ei.inventario_id IN (${phConf})
        AND sc.inicio_periodo BETWEEN ? AND ?
        AND (cat.año, cat.numero_catorcena) IN (${phCat})
@@ -220,8 +336,100 @@ export async function detectarConflictos(
     ...catorcenas.flatMap(c => [c.anio, c.numero])
   );
 
+  // FASE 3 — detalle por reserva de las celdas ya detectadas: estatus, artículo,
+  // APS/POST y DONDE vive (campaña o propuesta, circuito, espacio, periodo).
+  // Va acotada a los mismos sitios que la fase 2, asi que es igual de barata; sin
+  // esto la auditoria solo podia decir "hay 2 reservas" sin decir de que ni de quien.
+  const detalleRows = await prisma.$queryRawUnsafe<Array<{
+    inventario_id: number;
+    anio: number;
+    numero_catorcena: number;
+    reserva_id: number;
+    estatus: string | null;
+    estatus_original: string | null;
+    arte_aprobado: string | null;
+    tiene_arte: number | null;
+    articulo: string | null;
+    aps: number | null;
+    posted: number | null;
+    campana_id: number | null;
+    campana_nombre: string | null;
+    propuesta_id: number | null;
+    solicitud_cara_id: number;
+    espacio_id: number;
+    inicio_periodo: string | null;
+    fin_periodo: string | null;
+    fecha_reserva: string | null;
+    tentativa_en_campania: number | null;
+  }>>(
+    `SELECT
+       ei.inventario_id, cat.año AS anio, cat.numero_catorcena,
+       rsv.id AS reserva_id, rsv.estatus, rsv.estatus_original, rsv.arte_aprobado,
+       CASE WHEN rsv.archivo IS NOT NULL AND rsv.archivo <> '' THEN 1 ELSE 0 END AS tiene_arte,
+       sc.articulo, rsv.APS AS aps,
+       -- Mismo criterio que getHistorial: el APS cuenta como posteado solo si
+       -- aparece en la lista posted_aps de su campaña.
+       CASE
+         WHEN rsv.APS IS NOT NULL
+           AND cm.posted_aps IS NOT NULL
+           AND cm.posted_aps <> ''
+           AND cm.posted_aps REGEXP CONCAT('(^|[^0-9])', CAST(rsv.APS AS CHAR), '([^0-9]|$)')
+         THEN 1 ELSE 0
+       END AS posted,
+       cm.id AS campana_id, cm.nombre AS campana_nombre,
+       CAST(sc.idquote AS UNSIGNED) AS propuesta_id,
+       sc.id AS solicitud_cara_id, rsv.inventario_id AS espacio_id,
+       DATE_FORMAT(sc.inicio_periodo, '%Y-%m-%d') AS inicio_periodo,
+       DATE_FORMAT(sc.fin_periodo, '%Y-%m-%d') AS fin_periodo,
+       DATE_FORMAT(rsv.fecha_reserva, '%Y-%m-%d') AS fecha_reserva,
+       CASE WHEN ${TENTATIVA_EN_CAMPANIA_SQL} THEN 1 ELSE 0 END AS tentativa_en_campania
+     FROM espacio_inventario ei
+       INNER JOIN reservas rsv      ON ei.id = rsv.inventario_id
+       INNER JOIN solicitudCaras sc ON sc.id = rsv.solicitudCaras_id
+       INNER JOIN catorcenas cat    ON sc.inicio_periodo BETWEEN cat.fecha_inicio AND cat.fecha_fin
+       LEFT JOIN cotizacion ct ON sc.idquote = CAST(ct.id_propuesta AS CHAR) COLLATE utf8mb4_unicode_ci
+       LEFT JOIN campania cm ON cm.cotizacion_id = ct.id
+     WHERE rsv.deleted_at IS NULL
+       AND ${OCUPA_SQL}
+       AND ${NO_OCUPA_ARTICULO_SQL}
+       AND ei.inventario_id IN (${phConf})
+       AND sc.inicio_periodo BETWEEN ? AND ?
+       AND (cat.año, cat.numero_catorcena) IN (${phCat})
+     ORDER BY rsv.id`,
+    ...idsConflicto,
+    rango.inicio,
+    rango.fin,
+    ...catorcenas.flatMap(c => [c.anio, c.numero])
+  );
+
   const clave = (r: { inventario_id: number; anio: number; numero_catorcena: number }) =>
     `${r.inventario_id}|${r.anio}|${r.numero_catorcena}`;
+
+  const reservasPorCelda = new Map<string, ReservaEnCelda[]>();
+  for (const d of detalleRows) {
+    const k = clave(d);
+    const lista = reservasPorCelda.get(k) ?? [];
+    lista.push({
+      reserva_id: Number(d.reserva_id),
+      estatus: d.estatus || '',
+      estatus_original: d.estatus_original || null,
+      arte_aprobado: d.arte_aprobado || null,
+      tiene_arte: Boolean(Number(d.tiene_arte ?? 0)),
+      articulo: d.articulo ?? null,
+      aps: d.aps != null ? Number(d.aps) : null,
+      posted: Boolean(Number(d.posted ?? 0)),
+      campana_id: d.campana_id != null ? Number(d.campana_id) : null,
+      campana_nombre: d.campana_nombre ?? null,
+      propuesta_id: d.propuesta_id != null ? Number(d.propuesta_id) : null,
+      solicitud_cara_id: Number(d.solicitud_cara_id),
+      espacio_id: Number(d.espacio_id),
+      inicio_periodo: d.inicio_periodo ?? null,
+      fin_periodo: d.fin_periodo ?? null,
+      fecha_reserva: d.fecha_reserva ?? null,
+      tentativa_en_campania: Boolean(Number(d.tentativa_en_campania ?? 0)),
+    });
+    reservasPorCelda.set(k, lista);
+  }
   const porCelda = new Map(origenes.map(o => [clave(o), {
     origenes: Number(o.origenes),
     // 'id:nombre||id:nombre' → [{id, nombre}]. Solo el primer ':' separa, por
@@ -243,6 +451,7 @@ export async function detectarConflictos(
 
   return celdas.map(c => {
     const extra = porCelda.get(clave(c));
+    const reservas = reservasPorCelda.get(clave(c)) ?? [];
     return {
       ...c,
       n: Number(c.n),
@@ -250,8 +459,229 @@ export async function detectarConflictos(
       origenes: extra?.origenes ?? 1,
       campanas: extra?.campanas ?? [],
       propuestas: extra?.propuestas ?? [],
+      reservas,
+      tentativas_campania: reservas.filter(r => r.tentativa_en_campania).length,
     };
   });
+}
+
+/**
+ * APARTADOS SOBRE VENTA: celdas donde una pieza Tradicional YA está vendida en
+ * firme por una campaña y, encima, OTRA propuesta la sigue teniendo apartada
+ * (Reservado/Bonificado).
+ *
+ * Por qué es su propia categoría y no entra en `detectarConflictos`: ahí solo
+ * cuentan las ventas firmes, porque dos apartados de propuestas SÍ pueden
+ * encimarse por diseño (es el modelo de multireserva). Pero un apartado encima
+ * de algo YA VENDIDO no es multireserva legítima: es inventario que la propuesta
+ * cree tener y no va a poder llevarse. Normalmente el desalojo lo libera al
+ * momento de vender (ver inventario-bloqueo.service); lo que cae aquí es lo que
+ * se quedó colgado cuando ese desalojo no corrió.
+ *
+ * No es doble venta —al aprobar, el guardián descarta esas piezas—, pero el
+ * asesor se entera hasta ese momento. Esta vista lo hace visible antes.
+ */
+export async function detectarApartadosSobreVenta(
+  catorcenas: CatorcenaRef[],
+  ids?: number[] | null
+): Promise<CeldaConflicto[]> {
+  if (catorcenas.length === 0) return [];
+  if (ids && ids.length === 0) return [];
+
+  const rango = await rangoFechasDeCatorcenas(catorcenas);
+  if (!rango) return [];
+
+  const phCat = catorcenas.map(() => '(?,?)').join(',');
+  const filtroIds = ids ? `AND ei.inventario_id IN (${ids.map(() => '?').join(',')})` : '';
+  const params: unknown[] = [
+    rango.inicio,
+    rango.fin,
+    ...catorcenas.flatMap(c => [c.anio, c.numero]),
+    ...(ids ?? []),
+  ];
+
+  // FASE 1 — celdas que tienen a la vez venta firme y apartado tentativo.
+  // El filtro fino ("el apartado es de OTRA propuesta") se hace en JS con el
+  // detalle, porque en un GROUP BY no se puede comparar el conjunto de idquotes
+  // firmes contra el de los tentativos.
+  const celdas = await prisma.$queryRawUnsafe<Array<{
+    inventario_id: number;
+    codigo_unico: string | null;
+    plaza: string | null;
+    mueble: string | null;
+    ubicacion: string | null;
+    tradicional_digital: string | null;
+    anio: number;
+    numero_catorcena: number;
+    n: bigint | number;
+    firmes: bigint | number;
+    apartados: bigint | number;
+  }>>(
+    `SELECT
+       ei.inventario_id, i.codigo_unico, i.plaza, i.mueble, i.ubicacion,
+       i.tradicional_digital, cat.año AS anio, cat.numero_catorcena,
+       COUNT(DISTINCT rsv.id) AS n,
+       SUM(CASE WHEN rsv.estatus IN (${FIRME_SQL}) THEN 1 ELSE 0 END) AS firmes,
+       SUM(CASE WHEN rsv.estatus IN (${TENTATIVO_SQL}) THEN 1 ELSE 0 END) AS apartados
+     FROM espacio_inventario ei
+       INNER JOIN reservas rsv      ON ei.id = rsv.inventario_id
+       INNER JOIN solicitudCaras sc ON sc.id = rsv.solicitudCaras_id
+       INNER JOIN catorcenas cat    ON sc.inicio_periodo BETWEEN cat.fecha_inicio AND cat.fecha_fin
+       INNER JOIN inventarios i     ON i.id = ei.inventario_id
+     WHERE rsv.deleted_at IS NULL
+       AND rsv.estatus IN (${FIRME_SQL}, ${TENTATIVO_SQL})
+       AND ${NO_OCUPA_ARTICULO_SQL}
+       AND (i.tradicional_digital IS NULL OR i.tradicional_digital <> 'Digital')
+       AND sc.inicio_periodo BETWEEN ? AND ?
+       AND (cat.año, cat.numero_catorcena) IN (${phCat})
+       ${filtroIds}
+     GROUP BY ei.inventario_id, i.codigo_unico, i.plaza, i.mueble, i.ubicacion,
+              i.tradicional_digital, cat.año, cat.numero_catorcena
+     HAVING firmes >= 1 AND apartados >= 1
+     ORDER BY i.codigo_unico, cat.año, cat.numero_catorcena`,
+    ...params
+  );
+
+  if (celdas.length === 0) return [];
+
+  // FASE 2 — detalle de TODAS las reservas (firmes y apartados) de esas celdas.
+  // Mismo shape que la auditoría de ventas firmes para que la UI lo reutilice.
+  const idsCelda = [...new Set(celdas.map(c => c.inventario_id))];
+  const phConf = idsCelda.map(() => '?').join(',');
+  const detalleRows = await prisma.$queryRawUnsafe<Array<{
+    inventario_id: number;
+    anio: number;
+    numero_catorcena: number;
+    reserva_id: number;
+    estatus: string | null;
+    estatus_original: string | null;
+    arte_aprobado: string | null;
+    tiene_arte: number | null;
+    articulo: string | null;
+    aps: number | null;
+    posted: number | null;
+    campana_id: number | null;
+    campana_nombre: string | null;
+    propuesta_id: number | null;
+    solicitud_cara_id: number;
+    espacio_id: number;
+    inicio_periodo: string | null;
+    fin_periodo: string | null;
+    fecha_reserva: string | null;
+    es_apartado: number;
+    apartado_de_campania: number | null;
+  }>>(
+    `SELECT
+       ei.inventario_id, cat.año AS anio, cat.numero_catorcena,
+       rsv.id AS reserva_id, rsv.estatus, rsv.estatus_original, rsv.arte_aprobado,
+       CASE WHEN rsv.archivo IS NOT NULL AND rsv.archivo <> '' THEN 1 ELSE 0 END AS tiene_arte,
+       sc.articulo, rsv.APS AS aps,
+       CASE
+         WHEN rsv.APS IS NOT NULL
+           AND cm.posted_aps IS NOT NULL
+           AND cm.posted_aps <> ''
+           AND cm.posted_aps REGEXP CONCAT('(^|[^0-9])', CAST(rsv.APS AS CHAR), '([^0-9]|$)')
+         THEN 1 ELSE 0
+       END AS posted,
+       cm.id AS campana_id, cm.nombre AS campana_nombre,
+       CAST(sc.idquote AS UNSIGNED) AS propuesta_id,
+       sc.id AS solicitud_cara_id, rsv.inventario_id AS espacio_id,
+       DATE_FORMAT(sc.inicio_periodo, '%Y-%m-%d') AS inicio_periodo,
+       DATE_FORMAT(sc.fin_periodo, '%Y-%m-%d') AS fin_periodo,
+       DATE_FORMAT(rsv.fecha_reserva, '%Y-%m-%d') AS fecha_reserva,
+       CASE WHEN rsv.estatus IN (${TENTATIVO_SQL}) THEN 1 ELSE 0 END AS es_apartado,
+       CASE WHEN ${TENTATIVA_EN_CAMPANIA_SQL} THEN 1 ELSE 0 END AS apartado_de_campania
+     FROM espacio_inventario ei
+       INNER JOIN reservas rsv      ON ei.id = rsv.inventario_id
+       INNER JOIN solicitudCaras sc ON sc.id = rsv.solicitudCaras_id
+       INNER JOIN catorcenas cat    ON sc.inicio_periodo BETWEEN cat.fecha_inicio AND cat.fecha_fin
+       LEFT JOIN cotizacion ct ON sc.idquote = CAST(ct.id_propuesta AS CHAR) COLLATE utf8mb4_unicode_ci
+       LEFT JOIN campania cm ON cm.cotizacion_id = ct.id
+     WHERE rsv.deleted_at IS NULL
+       AND rsv.estatus IN (${FIRME_SQL}, ${TENTATIVO_SQL})
+       AND ${NO_OCUPA_ARTICULO_SQL}
+       AND ei.inventario_id IN (${phConf})
+       AND sc.inicio_periodo BETWEEN ? AND ?
+       AND (cat.año, cat.numero_catorcena) IN (${phCat})
+     ORDER BY es_apartado, rsv.id`,
+    ...idsCelda,
+    rango.inicio,
+    rango.fin,
+    ...catorcenas.flatMap(c => [c.anio, c.numero])
+  );
+
+  const clave = (r: { inventario_id: number; anio: number; numero_catorcena: number }) =>
+    `${r.inventario_id}|${r.anio}|${r.numero_catorcena}`;
+
+  const reservasPorCelda = new Map<string, ReservaEnCelda[]>();
+  for (const d of detalleRows) {
+    const k = clave(d);
+    const lista = reservasPorCelda.get(k) ?? [];
+    lista.push({
+      reserva_id: Number(d.reserva_id),
+      estatus: d.estatus || '',
+      estatus_original: d.estatus_original || null,
+      arte_aprobado: d.arte_aprobado || null,
+      tiene_arte: Boolean(Number(d.tiene_arte ?? 0)),
+      articulo: d.articulo ?? null,
+      aps: d.aps != null ? Number(d.aps) : null,
+      posted: Boolean(Number(d.posted ?? 0)),
+      campana_id: d.campana_id != null ? Number(d.campana_id) : null,
+      campana_nombre: d.campana_nombre ?? null,
+      propuesta_id: d.propuesta_id != null ? Number(d.propuesta_id) : null,
+      solicitud_cara_id: Number(d.solicitud_cara_id),
+      espacio_id: Number(d.espacio_id),
+      inicio_periodo: d.inicio_periodo ?? null,
+      fin_periodo: d.fin_periodo ?? null,
+      fecha_reserva: d.fecha_reserva ?? null,
+      es_apartado: Boolean(Number(d.es_apartado ?? 0)),
+      tentativa_en_campania: Boolean(Number(d.apartado_de_campania ?? 0)),
+    });
+    reservasPorCelda.set(k, lista);
+  }
+
+  const salida: CeldaConflicto[] = [];
+  for (const c of celdas) {
+    const reservas = reservasPorCelda.get(clave(c)) ?? [];
+    const duenosFirmes = new Set(
+      reservas.filter(r => !r.es_apartado).map(r => r.propuesta_id).filter((x): x is number => x != null)
+    );
+    // Solo interesa el apartado de OTRA propuesta. Si la misma propuesta tiene
+    // firme y tentativo sobre la pieza es un residuo suyo, no un choque con un tercero.
+    // Un apartado de una propuesta YA VENDIDA no es "apartado sobre venta": es
+    // doble venta y lo reporta detectarConflictos como CHOQUE (caso ORAL B).
+    // Aqui se excluye para no listarlo dos veces con dos severidades distintas.
+    const apartadosAjenos = reservas.filter(
+      r => r.es_apartado && !r.tentativa_en_campania && r.propuesta_id != null && !duenosFirmes.has(r.propuesta_id)
+    );
+    if (apartadosAjenos.length === 0) continue;
+
+    const campanas = new Map<number, string>();
+    for (const r of reservas) {
+      if (!r.es_apartado && r.campana_id != null) campanas.set(r.campana_id, r.campana_nombre || `Campaña ${r.campana_id}`);
+    }
+    const propuestas = [...new Set(apartadosAjenos.map(r => r.propuesta_id as number))];
+
+    salida.push({
+      inventario_id: Number(c.inventario_id),
+      codigo_unico: c.codigo_unico,
+      plaza: c.plaza,
+      mueble: c.mueble,
+      ubicacion: c.ubicacion,
+      tradicional_digital: c.tradicional_digital,
+      anio: Number(c.anio),
+      numero_catorcena: Number(c.numero_catorcena),
+      n: Number(c.n),
+      // "Orígenes" aquí = quién vendió + quién sigue apartando.
+      origenes: campanas.size + propuestas.length,
+      campanas: [...campanas.entries()].map(([id, nombre]) => ({ id, nombre })),
+      propuestas,
+      reservas,
+      firmes: Number(c.firmes),
+      apartados: apartadosAjenos.length,
+    });
+  }
+  return salida;
 }
 
 export interface ActorLimpieza {
@@ -319,9 +749,11 @@ export async function limpiarCeldasDuplicadas(
       idquote: string | null;
       campana_id: number | null;
       campana_nombre: string | null;
+      tentativa_en_campania: number | null;
     }>>(
       `SELECT rsv.id, rsv.APS, rsv.inventario_id AS espacio_id,
-              sc.idquote, cm.id AS campana_id, cm.nombre AS campana_nombre
+              sc.idquote, cm.id AS campana_id, cm.nombre AS campana_nombre,
+              CASE WHEN ${TENTATIVA_EN_CAMPANIA_SQL} THEN 1 ELSE 0 END AS tentativa_en_campania
          FROM espacio_inventario ei
          INNER JOIN reservas rsv      ON ei.id = rsv.inventario_id
          INNER JOIN solicitudCaras sc ON sc.id = rsv.solicitudCaras_id
@@ -330,7 +762,8 @@ export async function limpiarCeldasDuplicadas(
          LEFT JOIN campania cm ON cm.cotizacion_id = ct.id
         WHERE ei.inventario_id = ?
           AND rsv.deleted_at IS NULL
-          AND rsv.estatus IN (${FIRME_SQL})
+          AND ${OCUPA_SQL}
+          AND ${NO_OCUPA_ARTICULO_SQL}
           AND cat.año = ? AND cat.numero_catorcena = ?
         GROUP BY rsv.id, rsv.APS, rsv.inventario_id, sc.idquote, cm.id, cm.nombre
         ORDER BY rsv.id`,
@@ -342,6 +775,22 @@ export async function limpiarCeldasDuplicadas(
         inventario_id: celda.inventario_id, anio: celda.anio,
         numero_catorcena: celda.numero_catorcena, tipo: tipoCelda,
         motivo: 'Ya no hay reservas en conflicto',
+      });
+      continue;
+    }
+
+    // DOBLE VENTA (caso ORAL B 82120): un hold tentativo dentro de una campaña ya
+    // vendida casi siempre es el MAS ANTIGUO de la celda. La regla de choque
+    // conservaria ese hold y liberaria la venta firme de la otra campaña (si no
+    // tiene APS), que es exactamente al reves de lo que alguien querria decidir
+    // a ciegas. Nunca se limpia solo: va a revision manual con SAP.
+    const holdsCampania = reservas.filter(r => Number(r.tentativa_en_campania ?? 0) === 1);
+    if (holdsCampania.length > 0) {
+      const dueno = holdsCampania[0].campana_nombre ? ` (${holdsCampania[0].campana_nombre})` : '';
+      resultado.omitidas.push({
+        inventario_id: celda.inventario_id, anio: celda.anio,
+        numero_catorcena: celda.numero_catorcena, tipo: tipoCelda,
+        motivo: `DOBLE VENTA: reserva(s) tentativa(s) #${holdsCampania.map(r => r.id).join(', #')} pertenecen a una campaña ya vendida${dueno} y nunca se marcaron como venta. Decidir con Comercial y SAP, no se limpia solo`,
       });
       continue;
     }
@@ -820,6 +1269,24 @@ async function notificarConflictos(
   };
 
   const secciones: string[] = [];
+  // DOBLE VENTA silenciosa (caso ORAL B): va primero porque es lo mas grave y
+  // nunca se limpia solo.
+  const doblesVentas = [...choques, ...duplicados].filter(c => (c.tentativas_campania ?? 0) > 0);
+  if (doblesVentas.length > 0) {
+    const lineas = doblesVentas.slice(0, 8).map(c => {
+      const hold = c.reservas.find(r => r.tentativa_en_campania);
+      const otras = c.campanas.filter(x => x.id !== hold?.campana_id).map(x => x.nombre);
+      return `• ${c.codigo_unico || `#${c.inventario_id}`} · C${c.numero_catorcena}-${c.anio} · ` +
+        `${hold?.campana_nombre || `prop. #${hold?.propuesta_id}`} tiene la cara solo como apartado tentativo (reserva #${hold?.reserva_id}) ` +
+        `y ${otras.length > 0 ? otras.join(' / ') : 'otra campaña'} la vendió en firme encima`;
+    });
+    const resto = doblesVentas.length > 8 ? `\n… y ${doblesVentas.length - 8} más.` : '';
+    secciones.push(
+      `DOBLE VENTA (${doblesVentas.length} ${plural(doblesVentas.length, 'cara', 'caras')}): una campaña ya vendida tiene la cara solo como apartado tentativo ` +
+      `(nunca se marcó Vendido) y otra campaña la vendió en firme encima. No se limpia automáticamente: hay que decidir con Comercial y revisar APS en SAP.\n` +
+      lineas.join('\n') + resto
+    );
+  }
   if (limpiadas > 0 && limpieza) {
     const choquesLimpiados = limpieza.detalle.filter(d => d.tipo === 'choque').length;
     const dupsLimpiados = limpieza.detalle.length - choquesLimpiados;
@@ -856,6 +1323,7 @@ async function notificarConflictos(
 
   // Resumen corto para el título.
   const resumen: string[] = [];
+  if (doblesVentas.length > 0) resumen.push(`${doblesVentas.length} DOBLE VENTA`);
   if (limpiadas > 0) resumen.push(`${limpiadas} ${plural(limpiadas, 'resuelto', 'resueltos')} automáticamente`);
   if (omitidas.length > 0) resumen.push(`${omitidas.length} ${plural(omitidas.length, 'requiere', 'requieren')} revisión`);
   if (!limpieza && (choques.length + duplicados.length) > 0) resumen.push(`${choques.length + duplicados.length} pendientes`);

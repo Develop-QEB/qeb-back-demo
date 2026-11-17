@@ -3,12 +3,14 @@ import { createServer } from 'http';
 import app from './app';
 import prisma from './utils/prisma';
 import { initializeSocket } from './config/socket';
+import { withBi, attachBiRealtime } from './bi';
 import { enviarResumenAutorizacionesPendientes, depurarTareasAutorizacionResueltas } from './services/autorizacion.service';
 import { detectarYLimpiarZombis } from './services/zombi-monitor.service';
-import { enviarRecordatoriosPendientes } from './services/recordatorios.service';
-import { finalizarCampanasPorIniciarVencidas } from './services/campania-status.service';
+import { enviarRecordatoriosPendientes, enviarRecordatoriosActividadComercial } from './services/recordatorios.service';
+import { finalizarCampanasPorIniciarVencidas, inicializarCampanasPorIniciarActivas } from './services/campania-status.service';
 import { liberarReservasPropuestasVencidas } from './services/liberacion-reservas.service';
 import { ejecutarMonitorConflictos } from './services/conflictos-ocupacion.service';
+import { procesarVigenciasBloqueo } from './services/vigencia-bloqueo.service';
 import { chatbotController } from './controllers/chatbot.controller';
 
 if (process.env.NODE_ENV !== 'production') {
@@ -18,8 +20,8 @@ if (process.env.NODE_ENV !== 'production') {
  
 const PORT = process.env.PORT || 3000;
 
-// Crear servidor HTTP para Socket.io
-const httpServer = createServer(app);
+// Crear servidor HTTP para Socket.io (withBi devuelve el mismo app si BI_ENABLED no es 'true')
+const httpServer = createServer(withBi(app));
 
 /**
  * Programa una ejecución diaria a una hora fija en zona horaria America/Mexico_City.
@@ -75,6 +77,7 @@ async function main() {
   // Inicializar Socket.io
   initializeSocket(httpServer);
   console.log('[Socket] WebSocket server inicializado');
+  attachBiRealtime(httpServer);
 
   // Arrancar servidor HTTP PRIMERO para pasar health checks
   httpServer.listen(PORT, () => {
@@ -121,20 +124,67 @@ async function main() {
       // Recordatorios de historial (Acciones Manuales con fecha programada).
       // Cada dia a las 8am CDMX revisa entradas listas para notificar segun
       // fecha_entrega - recordar_dias_antes y crea tareas de tipo "Recordatorio".
-      programarDiario(8, 'Recordatorios 08:00', async () => { await enviarRecordatoriosPendientes(); });
+      // Akary 2026-11-17: tambien dispara recordatorios de Actividad Comercial
+      // (tareas tipo='Actividad Comercial' con activar_recordatorio en el JSON
+      // contenido). Son 2 flujos independientes: si uno truena, el otro sigue.
+      programarDiario(8, 'Recordatorios 08:00', async () => {
+        try { await enviarRecordatoriosPendientes(); }
+        catch (err) { console.error('[Recordatorios] Error en enviarRecordatoriosPendientes:', err); }
+        try { await enviarRecordatoriosActividadComercial(); }
+        catch (err) { console.error('[RecordatoriosAC] Error en enviarRecordatoriosActividadComercial:', err); }
+      });
       // Tambien dispara al arrancar para procesar pendientes acumulados (idempotente).
       enviarRecordatoriosPendientes().catch((err: unknown) => {
         console.error('[Recordatorios] Error en ejecucion inicial:', err);
       });
-
-      // A medianoche CDMX: las campañas pegadas en "Por iniciar" cuya fecha_fin ya
-      // pasó (dinámicamente "Pasada") se cambian a "finalizada". No toca los demás
-      // estados (Cancelada/Rechazada/Pausada/inactiva/En Operacion, etc.).
-      programarDiario(0, 'FinalizarCampanasVencidas 00:00', async () => { await finalizarCampanasPorIniciarVencidas(); });
-      // Tambien corre al arrancar para alinear las que ya estaban vencidas (idempotente).
-      finalizarCampanasPorIniciarVencidas().catch((err: unknown) => {
-        console.error('[FinalizarCampanas] Error en ejecucion inicial:', err);
+      enviarRecordatoriosActividadComercial().catch((err: unknown) => {
+        console.error('[RecordatoriosAC] Error en ejecucion inicial:', err);
       });
+
+      // A medianoche CDMX: ciclo de vida automatico del status de campaña alineado
+      // a sus fechas: "Por iniciar" (futura) -> "Inicializada" (activa) ->
+      // "finalizada" (pasada). Solo toca esos estatus automaticos; nunca los
+      // manuales (Cancelada/Rechazada/Pausada/inactiva/En Operacion, etc.).
+      // Se corre finalizar y luego inicializar (rangos de fecha disjuntos).
+      programarDiario(0, 'CicloStatusCampanas 00:00', async () => {
+        await finalizarCampanasPorIniciarVencidas();
+        await inicializarCampanasPorIniciarActivas();
+      });
+      // Tambien corre al arrancar para alinear las ya vencidas/activas (idempotente).
+      finalizarCampanasPorIniciarVencidas()
+        .then(() => inicializarCampanasPorIniciarActivas())
+        .catch((err: unknown) => {
+          console.error('[CicloStatusCampanas] Error en ejecucion inicial:', err);
+        });
+
+      // Monitor de conflictos de ocupacion sobre las catorcenas vigentes.
+      // Corre CADA HORA: la deteccion es una query agregada (~2s sobre el
+      // inventario completo). Solo cuenta reservas FIRMES; notifica SOLO lo
+      // nuevo (estado en `conflictos_ocupacion`) en un digest por persona, y
+      // auto-limpia duplicados y choques (en choques conserva la venta mas
+      // antigua). `monitorEnCurso` evita corridas encimadas.
+      {
+        let monitorEnCurso = false;
+        const MONITOR_INTERVALO_MS = 60 * 60 * 1000; // 1 hora
+        setInterval(() => {
+          if (monitorEnCurso) {
+            console.warn('[MonitorConflictos] corrida anterior sigue activa; se salta esta.');
+            return;
+          }
+          monitorEnCurso = true;
+          ejecutarMonitorConflictos()
+            .then(r => console.log(`[MonitorConflictos] detectados=${r.detectados} nuevos=${r.nuevos} (choque=${r.nuevosChoque} dup=${r.nuevosDuplicado}) resueltos=${r.resueltos} avisados=${r.notificados}`))
+            .catch((err: unknown) => console.error('[MonitorConflictos] Error en corrida horaria:', err))
+            .finally(() => { monitorEnCurso = false; });
+        }, MONITOR_INTERVALO_MS);
+      }
+      // Al arrancar corre SIN notificar (y sin limpiar): siembra el estado con
+      // lo que ya existe para que el primer aviso real sea de lo nuevo.
+      ejecutarMonitorConflictos({ notificar: false })
+        .then(r => console.log(`[MonitorConflictos] siembra inicial: ${r.detectados} conflictos registrados sin notificar`))
+        .catch((err: unknown) => {
+          console.error('[MonitorConflictos] Error en ejecucion inicial:', err);
+        });
 
       // Liberacion de reservas por Criterio 1 (30 dias). Cada dia a las 2am CDMX
       // (hora valle) libera las reservas de inventario de las propuestas creadas
@@ -145,6 +195,16 @@ async function main() {
       // Tambien corre al arrancar para procesar las ya vencidas (idempotente).
       liberarReservasPropuestasVencidas().catch((err: unknown) => {
         console.error('[LiberacionReservas] Error en ejecucion inicial:', err);
+      });
+
+      // Vigencia de bloqueos de inventario (No Disponible / Inhabilitado). Cada
+      // dia a las 00:00 CDMX: aplica los bloqueos programados cuya fecha de
+      // inicio ya llego y crea la tarea 'Vigencia Bloqueo Inventario' a quien
+      // bloqueo cuando se cumple la fecha fin (desde la tarea se rehabilita).
+      // Idempotente (bloqueo_aviso_at) + corrida inicial al arrancar.
+      programarDiario(0, 'VigenciaBloqueos 00:00', async () => { await procesarVigenciasBloqueo(); });
+      procesarVigenciasBloqueo().catch((err: unknown) => {
+        console.error('[VigenciaBloqueos] Error en ejecucion inicial:', err);
       });
 
       // Monitor de conflictos de ocupacion sobre las catorcenas vigentes.
@@ -163,7 +223,10 @@ async function main() {
             return;
           }
           monitorEnCurso = true;
-          ejecutarMonitorConflictos()
+          // autoLimpiar:false — decisión 2026-09-02: el monitor solo detecta y
+          // notifica; la limpieza de duplicados se hace únicamente con el botón
+          // de la auditoría (con revisión humana de qué se libera).
+          ejecutarMonitorConflictos({ autoLimpiar: false })
             .then(r => console.log(`[MonitorConflictos] detectados=${r.detectados} nuevos=${r.nuevos} (choque=${r.nuevosChoque} dup=${r.nuevosDuplicado}) resueltos=${r.resueltos} avisados=${r.notificados}`))
             .catch((err: unknown) => console.error('[MonitorConflictos] Error en corrida horaria:', err))
             .finally(() => { monitorEnCurso = false; });

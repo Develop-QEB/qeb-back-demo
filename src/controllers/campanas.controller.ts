@@ -15,19 +15,38 @@ import {
   crearAutorizacionEliminacionCampana,
   ejecutarEliminacionCarasCampana,
   TIPO_FILTRO_ELIMINACION,
-  TIPO_AUTORIZACION_ELIMINACION
+  TIPO_AUTORIZACION_ELIMINACION,
+  getSapDatabaseDePropuesta
 } from '../services/autorizacion.service';
-import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, resolverCalendarioReserva } from '../services/circuitos.service';
-import { getEspaciosBloqueados, createReservaConLock, desplazarTentativasEnEspacios, notificarReservasDesplazadas, ESTATUS_FIRME, ESTATUS_TENTATIVO } from '../services/inventario-bloqueo.service';
+import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, resolverCalendarioReserva, anclarPeriodoCatorcena } from '../services/circuitos.service';
+import { aplicarHookRecepcion, aplicarHookInstalacion, registrarMovimiento } from '../services/almacenArtes.service';
+import { normalizaHoraHHMM } from '../utils/dateHelper';
+import { getEspaciosBloqueados, createReservaConLock, desplazarTentativasEnEspacios, notificarReservasDesplazadas, ESTATUS_FIRME, ESTATUS_TENTATIVO, ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL, esInventarioNoUtilizable } from '../services/inventario-bloqueo.service';
+import { evaluarCompletadoSeguro } from '../services/circuito-completado.service';
 import { isCircuitoDigital } from '../lib/circuitos';
-import { bonifCaraOverride } from '../utils/bonifCara';
+import { bonifCaraOverride, rtCarasInvariante, esArticuloServicioCF, esArticuloBfCf } from '../utils/bonifCara';
 import { emitToCampana, emitToAll, emitToCampanas, emitToDashboard, SOCKET_EVENTS } from '../config/socket';
 import { correoPermitido } from '../utils/correoPrefs';
-import { hasFullVisibility, hasTeamVisibility, getTeamMemberIds, getVisibleCampanaIds, esAsesorComercial } from '../utils/permissions';
+import { hasFullVisibility, hasTeamVisibility, getTeamMemberIds, getVisibleCampanaIds, esAsesorComercial, bloqueoAjusteComercialCampana, esTrafico, cambiosTarifaCostoProhibidos, mensajeBloqueoTrafico, logIntentoTrafico } from '../utils/permissions';
 import { uploadToCloudinary } from '../config/cloudinary';
 import { serializeBigInt } from '../utils/serialization';
 import { logHistorial } from '../utils/historial';
+import { catorcenaLabel } from '../utils/catorcena';
 import { cache, CACHE_KEYS, CACHE_TTL } from '../utils/cache';
+import {
+  parseAutorizacionFiltro,
+  parseStatusLista,
+  sqlStatusOAutorizacion,
+  parseEstatusValorLista, sqlDetallesDespuesEn,
+  periodoDesdeFiltro,
+  sqlExisteCaraConAutorizacion,
+  sqlPropuestasConCambioAutorizacion,
+  resumenAutorizacionPorPropuesta,
+  cambiosAutorizacionPorPropuesta,
+  cambiosEstatusPorRef,
+  unirCambios,
+  type CambiosFechas,
+} from '../utils/autorizacionFiltro';
 import {
   verificarAutorizacionEjecucion,
   cerrarPorEjecucion,
@@ -35,6 +54,30 @@ import {
   esRolTI,
   puedeBypassearDesposteo,
 } from '../services/desposteo.service';
+import { onFinalizarTareaSeguimiento } from '../services/pruebasColor.service';
+import { computePosteoStats } from '../services/posteo-stats.service';
+import { recalcularPresupuestoSolicitud, recalcularPresupuestoMultiple } from '../services/solicitud-presupuesto.service';
+
+// Candado APS ↔ autorización de Direcciones. Devuelve null si la cara está
+// aprobada por DG y DCM (null/undefined cuenta como 'aprobado', igual que el
+// default de la columna). Si no, devuelve un texto legible con la dimensión y
+// el estado que la bloquea (pendiente / rechazado / correccion).
+const ESTADO_AUTORIZACION_LABEL: Record<string, string> = {
+  pendiente: 'pendiente de autorización',
+  rechazado: 'rechazada',
+  correccion: 'devuelta a corrección',
+};
+export function describirBloqueoAutorizacionCara(
+  autorizacionDg: string | null | undefined,
+  autorizacionDcm: string | null | undefined,
+): string | null {
+  const motivos: string[] = [];
+  const dg = (autorizacionDg || 'aprobado').toLowerCase();
+  const dcm = (autorizacionDcm || 'aprobado').toLowerCase();
+  if (dg !== 'aprobado') motivos.push(`Dirección General ${ESTADO_AUTORIZACION_LABEL[dg] || dg}`);
+  if (dcm !== 'aprobado') motivos.push(`Dirección Comercial ${ESTADO_AUTORIZACION_LABEL[dcm] || dcm}`);
+  return motivos.length > 0 ? motivos.join(' y ') : null;
+}
 
 // Select seguro para campania - excluye posted_aps que puede no existir en producción
 const CAMPANIA_SAFE_SELECT = {
@@ -285,6 +328,23 @@ const markReservasComoInstaladas = async (params: {
     }
   }
 
+  // 5.b) Hook Almacen Artes — restar 1 del stock del arte por cada reserva
+  //     marcada como instalada. Solo en modo 'instalado' (en rotacion la
+  //     reserva NO queda instalada). #1219184885843086
+  if (mode === 'instalado') {
+    try {
+      await aplicarHookInstalacion(prisma, {
+        tareaId: nuevaInstalacion.id,
+        campaniaId: campanaId,
+        idsReservas: allAffectedReservaIds,
+        usuarioId: params.userId ?? null,
+        usuarioNombre: userName,
+      });
+    } catch (errAlm) {
+      console.error('Almacen Artes hook Instalacion fallo (no bloquea):', errAlm);
+    }
+  }
+
   // 6) Sockets
   emitToCampana(campanaId, SOCKET_EVENTS.TAREA_CREADA, {
     tareaId: nuevaInstalacion.id,
@@ -355,7 +415,7 @@ async function buildInventarioOcupacionRows(
     occByInv.set(Number(o.inventario_id), { firme: Number(o.has_firme) === 1, tent: Number(o.has_tent) === 1 });
   }
 
-  // 2) Catálogo de inventario (excluye Bloqueado/Inactivo, igual que getDisponibles).
+  // 2) Catálogo de inventario (excluye Bloqueado/Inhabilitado/Inactivo, igual que getDisponibles).
   const inv = await prisma.$queryRawUnsafe<{
     id: number; codigo_unico: string | null; tipo_de_cara: string | null;
     tipo_de_mueble: string | null; mueble: string | null; plaza: string | null;
@@ -364,7 +424,7 @@ async function buildInventarioOcupacionRows(
     `SELECT id, codigo_unico, tipo_de_cara, tipo_de_mueble, mueble, plaza, municipio,
             tradicional_digital, cto
        FROM inventarios
-      WHERE (estatus IS NULL OR estatus NOT IN ('Bloqueado', 'Inactivo'))`
+      WHERE (estatus IS NULL OR estatus NOT IN (${ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL}))`
   );
 
   const dateOnly = (d: Date): string => {
@@ -465,6 +525,144 @@ async function buildInventarioOcupacionRows(
   return rows;
 }
 
+/**
+ * Búsqueda libre del listado de campañas. Compartida por getAll, getStats y
+ * getExportLayout para que los tres endpoints acoten exactamente el mismo
+ * universo (si difieren, el conteo de KPIs no cuadra con la tabla).
+ *
+ * Tokenización por '|' (tags del frontend) con OR entre tags: "walmart|paramount"
+ * devuelve ambos. Términos numéricos buscan SOLO por cm.id (no por id de
+ * propuesta: en los casos con desfase de IDs confundía a tráfico/asesoras).
+ *
+ * Términos de texto buscan con LIKE en: nombre de campaña, artículo, marca,
+ * cliente, razón social, CUIC, asesor, asignado de la propuesta, creador de la
+ * solicitud, plaza (ciudad del circuito o plaza del inventario reservado) y,
+ * para términos de más de 3 caracteres, código único de inventario.
+ *
+ * Devuelve la condición SQL (ya entre paréntesis) y agrega sus placeholders a
+ * `params` en orden. Debe invocarse en el MISMO punto donde antes se armaba la
+ * condición inline, porque el orden de params sigue al de conditions.
+ */
+async function buildCampanaSearchCondition(
+  search: string | undefined,
+  params: (string | number)[],
+): Promise<string | null> {
+  if (!search) return null;
+  const phrases = search.split('|').map(p => p.trim()).filter(Boolean);
+  if (phrases.length === 0) return null;
+
+  const numericTerms = phrases.filter(t => !isNaN(parseInt(t)) && String(parseInt(t)) === t);
+  const textTerms = phrases.filter(t => isNaN(parseInt(t)) || String(parseInt(t)) !== t);
+
+  const orClauses: string[] = [];
+
+  if (numericTerms.length > 0) {
+    orClauses.push(`cm.id IN (${numericTerms.map(() => '?').join(',')})`);
+    params.push(...numericTerms.map(t => parseInt(t)));
+  }
+
+  // Columnas directas de los joins base (cm, cl, ct, pr, s). Todas estas
+  // tablas ya están en el FROM de los tres endpoints.
+  const LIKE_FIELDS = [
+    'cm.nombre',
+    'cm.articulo',
+    'COALESCE(s.marca_nombre, cl.T2_U_Marca)',
+    'cl.T0_U_Cliente',
+    'cl.T0_U_RazonSocial',
+    'cl.CUIC',
+    'cl.T0_U_Asesor',
+    'pr.asignado',
+    's.nombre_usuario',
+  ];
+
+  for (const term of textTerms) {
+    const searchPattern = `%${term}%`;
+    let searchClause = '(' + LIKE_FIELDS.map(f => `${f} LIKE ?`).join(' OR ');
+    params.push(...LIKE_FIELDS.map(() => searchPattern));
+
+    // Plaza (pre-query): propuestas con algún circuito cuya ciudad coincide,
+    // o con alguna reserva sobre un inventario cuya plaza coincide. Antes era
+    // un EXISTS correlacionado que recorría reservas POR CADA campaña del
+    // listado: con cualquier término de texto la query pasaba de los 30s del
+    // MAX_EXECUTION_TIME y el buscador se quedaba "cargando". Resolverlo aquí
+    // una sola vez lo convierte en un IN de ids (mismo truco que la rama de
+    // codigo_unico de abajo).
+    if (term.length >= 2) {
+      const [ciudadRows, plazaRows] = await Promise.all([
+        prisma.$queryRawUnsafe<{ idquote: string | null }[]>(
+          `SELECT /*+ MAX_EXECUTION_TIME(15000) */ DISTINCT idquote
+             FROM solicitudCaras
+            WHERE ciudad LIKE ? AND idquote IS NOT NULL
+            LIMIT 5000`,
+          searchPattern,
+        ),
+        prisma.$queryRawUnsafe<{ idquote: string | null }[]>(
+          `SELECT /*+ MAX_EXECUTION_TIME(15000) */ DISTINCT sc.idquote
+             FROM inventarios i
+            INNER JOIN espacio_inventario ei ON ei.inventario_id = i.id
+            INNER JOIN reservas r ON r.inventario_id = ei.id AND r.deleted_at IS NULL
+            INNER JOIN solicitudCaras sc ON sc.id = r.solicitudCaras_id
+            WHERE i.plaza LIKE ?
+            LIMIT 5000`,
+          searchPattern,
+        ),
+      ]);
+      const propIdsPlaza = Array.from(new Set(
+        [...ciudadRows, ...plazaRows]
+          .map(r => Number(r.idquote))
+          .filter(n => Number.isFinite(n) && n > 0)
+      ));
+      if (propIdsPlaza.length > 0) {
+        searchClause += ` OR ct.id_propuesta IN (${propIdsPlaza.map(() => '?').join(',')})`;
+        params.push(...propIdsPlaza);
+      }
+    }
+
+    // Código único de inventario (pre-query): solo para términos largos para
+    // no disparar un scan de inventarios con 1-3 letras.
+    if (term.length > 3) {
+      const invMatchRows = await prisma.$queryRawUnsafe<{ id: number }[]>(
+        `SELECT id FROM inventarios WHERE codigo_unico LIKE ? LIMIT 200`,
+        searchPattern
+      );
+
+      if (invMatchRows.length > 0) {
+        const invMatchIds = invMatchRows.map(r => r.id);
+        const phInv = invMatchIds.map(() => '?').join(',');
+        const scRows = await prisma.$queryRawUnsafe<{ idquote: string | null }[]>(
+          `SELECT DISTINCT sc.idquote
+           FROM espacio_inventario ei
+           INNER JOIN reservas rsv ON rsv.inventario_id = ei.id AND rsv.deleted_at IS NULL
+           INNER JOIN solicitudCaras sc ON sc.id = rsv.solicitudCaras_id
+           WHERE ei.inventario_id IN (${phInv})`,
+          ...invMatchIds
+        );
+        const propIdsByInv = scRows.map(r => Number(r.idquote)).filter(Boolean);
+        if (propIdsByInv.length > 0) {
+          const phPr = propIdsByInv.map(() => '?').join(',');
+          const campRows = await prisma.$queryRawUnsafe<{ id: number }[]>(
+            `SELECT DISTINCT cm.id
+             FROM cotizacion ct
+             INNER JOIN campania cm ON cm.cotizacion_id = ct.id
+             WHERE ct.id_propuesta IN (${phPr})`,
+            ...propIdsByInv
+          );
+          if (campRows.length > 0) {
+            const phCm = campRows.map(() => '?').join(',');
+            searchClause += ` OR cm.id IN (${phCm})`;
+            params.push(...campRows.map(c => c.id));
+          }
+        }
+      }
+    }
+    searchClause += ')';
+    orClauses.push(searchClause);
+  }
+
+  if (orClauses.length === 0) return null;
+  return `(${orClauses.join(' OR ')})`;
+}
+
 export class CampanasController {
   async getAll(req: AuthRequest, res: Response): Promise<void> {
     try {
@@ -487,11 +685,19 @@ export class CampanasController {
       const creacionDesde = (modoHistorial === 'creacion' ? fechaDesde : '') || (req.query.creacionDesde as string);
       const creacionHasta = (modoHistorial === 'creacion' ? fechaHasta : '') || (req.query.creacionHasta as string);
       const excludeRechazadas = req.query.excludeRechazadas === 'true';
+      // Filtro por autorización de circuitos (`autorizacion=pend_dg,...`),
+      // estatus de autorización en el filtro de historial (`estatusValor=auth:x`)
+      // y fechas de último cambio por fila (`includeCambios=true`, para el orden
+      // "Último cambio"). Ver utils/autorizacionFiltro.
+      const autorizacionKeys = parseAutorizacionFiltro(req.query.autorizacion);
+      const estatusValorLista = parseEstatusValorLista(estatusValor);
+      const includeCambios = req.query.includeCambios === 'true';
 
       // Caché: misma combinación de usuario+filtros devuelve resultado cacheado (30s)
       const cacheKey = CACHE_KEYS.CAMPANAS_LIST(JSON.stringify({
         u: req.user?.userId, page, limit, status, search, yearInicio, yearFin, catorcenaInicio, catorcenaFin, tipoPeriodo,
-        cambioEstatusDesde, cambioEstatusHasta, creacionDesde, creacionHasta, estatusValor, excludeRechazadas
+        cambioEstatusDesde, cambioEstatusHasta, creacionDesde, creacionHasta, estatusValor, excludeRechazadas,
+        autorizacion: autorizacionKeys, includeCambios,
       }));
       const cached = cache.get<any>(cacheKey);
       if (cached) {
@@ -509,19 +715,19 @@ export class CampanasController {
       // específico se respeta. Si pide Rechazada con excludeRechazadas=true,
       // gana excludeRechazadas (siempre se ocultan). Inactivas se siguen ocultando
       // cuando no hay status explícito.
-      if (excludeRechazadas) {
-        if (status && status !== 'Rechazada' && status !== 'Cancelada') {
-          conditions.push('cm.status = ?');
-          params.push(status);
-        } else {
-          conditions.push("cm.status != 'inactiva'");
-        }
-        conditions.push("cm.status NOT IN ('Rechazada', 'Cancelada')");
-      } else if (status) {
-        conditions.push('cm.status = ?');
-        params.push(status);
-      } else {
+      // `status` es multiselect (CSV). Si además viene `autorizacion`, el IN se
+      // combina en OR con el EXISTS de circuitos más abajo (misma lista en la UI).
+      const statusLista = parseStatusLista(status)
+        .filter(s => !excludeRechazadas || (s !== 'Rechazada' && s !== 'Cancelada'));
+      const statusEnOr = autorizacionKeys.length > 0;
+      if (statusLista.length > 0 && !statusEnOr) {
+        conditions.push(`cm.status IN (${statusLista.map(() => '?').join(',')})`);
+        params.push(...statusLista);
+      } else if (!statusLista.includes('inactiva')) {
         conditions.push("cm.status != 'inactiva'");
+      }
+      if (excludeRechazadas) {
+        conditions.push("cm.status NOT IN ('Rechazada', 'Cancelada')");
       }
 
       if (tipoPeriodo && tipoPeriodo !== 'todas') {
@@ -529,85 +735,33 @@ export class CampanasController {
         params.push(tipoPeriodo);
       }
 
-      if (search) {
-        // Tokenización por '|' + OR entre tags y entre campos. Permite sumar
-        // términos (ej. "walmart|paramount" devuelve ambos). Se preserva la
-        // búsqueda por codigo_unico de inventarios (pre-query) para términos largos.
-        const phrases = search.split('|').map(p => p.trim()).filter(Boolean);
-        const numericTerms = phrases.filter(t => !isNaN(parseInt(t)) && String(parseInt(t)) === t);
-        const textTerms = phrases.filter(t => isNaN(parseInt(t)) || String(parseInt(t)) !== t);
-
-        const orClauses: string[] = [];
-
-        if (numericTerms.length > 0) {
-          // Buscar SOLO por cm.id en el listado de campañas. Antes incluía
-          // ct.id_propuesta como OR — en los 68 casos con desfase de IDs,
-          // teclear un prop.id devolvía la cm asociada (con un cm.id distinto),
-          // confundiendo a tráfico/asesoras. Si el usuario quiere buscar por
-          // id propuesta, debe usar la pantalla de Propuestas.
-          orClauses.push(`cm.id IN (${numericTerms.map(() => '?').join(',')})`);
-          params.push(...numericTerms.map(t => parseInt(t)));
-        }
-
-        for (const term of textTerms) {
-          const searchPattern = `%${term}%`;
-          let searchClause = `(cm.nombre LIKE ? OR COALESCE(s.marca_nombre, cl.T2_U_Marca) LIKE ? OR cl.T0_U_RazonSocial LIKE ? OR cl.CUIC LIKE ?`;
-          params.push(searchPattern, searchPattern, searchPattern, searchPattern);
-
-          if (term.length > 3) {
-            const invMatchRows = await prisma.$queryRawUnsafe<{ id: number }[]>(
-              `SELECT id FROM inventarios WHERE codigo_unico LIKE ? LIMIT 200`,
-              searchPattern
-            );
-
-            if (invMatchRows.length > 0) {
-              const invMatchIds = invMatchRows.map(r => r.id);
-              const phInv = invMatchIds.map(() => '?').join(',');
-              const scRows = await prisma.$queryRawUnsafe<{ idquote: string | null }[]>(
-                `SELECT DISTINCT sc.idquote
-                 FROM espacio_inventario ei
-                 INNER JOIN reservas rsv ON rsv.inventario_id = ei.id AND rsv.deleted_at IS NULL
-                 INNER JOIN solicitudCaras sc ON sc.id = rsv.solicitudCaras_id
-                 WHERE ei.inventario_id IN (${phInv})`,
-                ...invMatchIds
-              );
-              const propIdsByInv = scRows.map(r => Number(r.idquote)).filter(Boolean);
-              if (propIdsByInv.length > 0) {
-                const phPr = propIdsByInv.map(() => '?').join(',');
-                const campRows = await prisma.$queryRawUnsafe<{ id: number }[]>(
-                  `SELECT DISTINCT cm.id
-                   FROM cotizacion ct
-                   INNER JOIN campania cm ON cm.cotizacion_id = ct.id
-                   WHERE ct.id_propuesta IN (${phPr})`,
-                  ...propIdsByInv
-                );
-                if (campRows.length > 0) {
-                  const phCm = campRows.map(() => '?').join(',');
-                  searchClause += ` OR cm.id IN (${phCm})`;
-                  params.push(...campRows.map(c => c.id));
-                }
-              }
-            }
-          }
-          searchClause += ')';
-          orClauses.push(searchClause);
-        }
-
-        if (orClauses.length > 0) {
-          conditions.push(`(${orClauses.join(' OR ')})`);
-        }
-      }
+      const searchCondition = await buildCampanaSearchCondition(search, params);
+      if (searchCondition) conditions.push(searchCondition);
 
       // Filtros por historial (cambio de estatus / creacion) en rango de fechas.
       // EXISTS contra historial con tipo='Campaña'. fecha hasta = fin de dia.
       const endOfDayStr = (s: string): string => `${s} 23:59:59`;
       if (cambioEstatusDesde || cambioEstatusHasta) {
-        let sub = `EXISTS (SELECT 1 FROM historial h_ce WHERE h_ce.ref_id = cm.id AND h_ce.tipo = 'Campaña' AND h_ce.accion = 'Cambio de estado'`;
-        if (cambioEstatusDesde) { sub += ` AND h_ce.fecha_hora >= ?`; params.push(cambioEstatusDesde); }
-        if (cambioEstatusHasta) { sub += ` AND h_ce.fecha_hora <= ?`; params.push(endOfDayStr(cambioEstatusHasta)); }
-        if (estatusValor) { sub += ` AND h_ce.detalles LIKE ?`; params.push(`%"despues":"${estatusValor}"%`); }
-        sub += `)`;
-        conditions.push(sub);
+        // "Cambió a ..." es multiselect: OR entre estatus de la entidad (EXISTS
+        // sobre "Cambio de estado") y estatus de autorización de circuitos
+        // (historial de autorización de la propuesta; ver utils/autorizacionFiltro).
+        // Sin selección, cualquier cambio de estado en el rango.
+        const ors: string[] = [];
+        if (estatusValorLista.estatus.length > 0 || estatusValorLista.auth.length === 0) {
+          let sub = `EXISTS (SELECT 1 FROM historial h_ce WHERE h_ce.ref_id = cm.id AND h_ce.tipo = 'Campaña' AND h_ce.accion = 'Cambio de estado'`;
+          if (cambioEstatusDesde) { sub += ` AND h_ce.fecha_hora >= ?`; params.push(cambioEstatusDesde); }
+          if (cambioEstatusHasta) { sub += ` AND h_ce.fecha_hora <= ?`; params.push(endOfDayStr(cambioEstatusHasta)); }
+          const d = sqlDetallesDespuesEn('h_ce.detalles', estatusValorLista.estatus);
+          if (d.sql) { sub += ` AND ${d.sql}`; params.push(...d.params); }
+          sub += `)`;
+          ors.push(sub);
+        }
+        if (estatusValorLista.auth.length > 0) {
+          const sub = sqlPropuestasConCambioAutorizacion(estatusValorLista.auth, cambioEstatusDesde, cambioEstatusHasta);
+          ors.push(`ct.id_propuesta IN (${sub.sql})`);
+          params.push(...(sub.params as (string | number)[]));
+        }
+        conditions.push(ors.length === 1 ? ors[0] : `(${ors.join(' OR ')})`);
       }
       if (creacionDesde || creacionHasta) {
         let sub = `EXISTS (SELECT 1 FROM historial h_cr WHERE h_cr.ref_id = cm.id AND h_cr.tipo = 'Campaña' AND h_cr.accion IN ('Creación','Creacion','Inicio')`;
@@ -655,6 +809,19 @@ export class CampanasController {
           conditions.push('YEAR(cm.fecha_inicio) <= ? AND YEAR(cm.fecha_fin) >= ?');
           params.push(yearFin, yearInicio);
         }
+      }
+
+      // Filtro por autorización de circuitos: entra la campaña con AL MENOS UN
+      // circuito en alguno de los estatus pedidos; con filtro de Periodo solo
+      // cuentan los circuitos que solapan ese rango.
+      const periodoAut = periodoDesdeFiltro(
+        filterFechaInicio && filterFechaFin ? { inicio: filterFechaInicio, fin: filterFechaFin } : null,
+        yearInicio, yearFin,
+      );
+      if (autorizacionKeys.length > 0) {
+        const ex = sqlStatusOAutorizacion('cm.status', statusLista, sqlExisteCaraConAutorizacion(autorizacionKeys, 'ct.id_propuesta', periodoAut));
+        conditions.push(ex.sql);
+        params.push(...(ex.params as (string | number)[]));
       }
 
       // Visibility filter: pre-computar IDs visibles (cacheado) en vez de FIND_IN_SET por fila
@@ -800,7 +967,7 @@ export class CampanasController {
           INNER JOIN catorcenas cat_i ON sc_i.inicio_periodo >= cat_i.fecha_inicio AND sc_i.fin_periodo <= cat_i.fecha_fin
           INNER JOIN cotizacion ct_i ON sc_i.idquote = CAST(ct_i.id_propuesta AS CHAR) COLLATE utf8mb4_unicode_ci
           WHERE ct_i.id IN (${ctIdPh})
-            AND COALESCE(sc_i.articulo, '') NOT LIKE 'IM-%' AND COALESCE(sc_i.articulo, '') NOT LIKE 'ESP%' AND COALESCE(sc_i.articulo, '') NOT LIKE 'ES-%' AND COALESCE(sc_i.articulo, '') NOT LIKE '%-QR'
+            AND COALESCE(sc_i.articulo, '') NOT LIKE 'IM-%' AND COALESCE(sc_i.articulo, '') NOT LIKE 'ESP%' AND COALESCE(sc_i.articulo, '') NOT LIKE 'ES-%' AND COALESCE(sc_i.articulo, '') NOT LIKE '%-QR' AND COALESCE(sc_i.articulo, '') NOT REGEXP '^CF-?[0-9]'
           GROUP BY ct_i.id
         ) inc_agg ON inc_agg.cotizacion_id = ct.id
         WHERE cm.id IN (${cmIdPh})
@@ -890,6 +1057,34 @@ export class CampanasController {
         ).catch(() => [] as { id: number }[]);
         const postedSet = new Set(postedIds.map(r => Number(r.id)));
         campanas.forEach((c: any) => { c.has_post = postedSet.has(Number(c.id)) ? 1 : 0; });
+      }
+
+      // Resumen de autorización por fila (circuitos por estatus, acotado al
+      // periodo filtrado) y, si se pide, fechas de último cambio por estatus de
+      // campaña y de autorización para el orden "Último cambio". El historial
+      // de 'Cambio de estado' de campaña se escribió con ref_id = id de
+      // propuesta (back actual) o id de campaña (versiones previas): se
+      // consultan ambos y se unen.
+      if (campanas.length > 0) {
+        const propIdsPagina = Array.from(new Set(
+          campanas.map((c: any) => Number(c.propuesta_id)).filter((n: number) => Number.isInteger(n) && n > 0)
+        ));
+        const [resumenAutMap, cambiosAutMap, cambiosEstatusMap] = await Promise.all([
+          resumenAutorizacionPorPropuesta(propIdsPagina, periodoAut),
+          includeCambios ? cambiosAutorizacionPorPropuesta(propIdsPagina) : Promise.resolve(new Map<number, CambiosFechas>()),
+          includeCambios ? cambiosEstatusPorRef('Campaña', [...propIdsPagina, ...campaignIds]) : Promise.resolve(new Map<number, CambiosFechas>()),
+        ]);
+        campanas.forEach((c: any) => {
+          const pid = Number(c.propuesta_id) || 0;
+          c.autorizacion_resumen = (pid > 0 && resumenAutMap.get(pid)) || null;
+          if (includeCambios) {
+            c.cambios = unirCambios(
+              cambiosEstatusMap.get(Number(c.id)),
+              pid > 0 ? cambiosEstatusMap.get(pid) : null,
+              pid > 0 ? cambiosAutMap.get(pid) : null,
+            );
+          }
+        });
       }
 
       // Convert BigInt to Number for JSON serialization
@@ -1044,13 +1239,13 @@ export class CampanasController {
                  INNER JOIN catorcenas cat2 ON cal2.fecha_inicio >= cat2.fecha_inicio AND cal2.fecha_fin <= cat2.fecha_fin
                  WHERE sc2.idquote = ? AND r2.deleted_at IS NULL
                    AND ? BETWEEN cat2.fecha_inicio AND cat2.fecha_fin
-                   AND COALESCE(sc2.articulo, '') NOT LIKE 'IM-%' AND COALESCE(sc2.articulo, '') NOT LIKE 'ESP%' AND COALESCE(sc2.articulo, '') NOT LIKE 'ES-%' AND COALESCE(sc2.articulo, '') NOT LIKE '%-QR'
+                   AND COALESCE(sc2.articulo, '') NOT LIKE 'IM-%' AND COALESCE(sc2.articulo, '') NOT LIKE 'ESP%' AND COALESCE(sc2.articulo, '') NOT LIKE 'ES-%' AND COALESCE(sc2.articulo, '') NOT LIKE '%-QR' AND COALESCE(sc2.articulo, '') NOT REGEXP '^CF-?[0-9]'
                 ) as cnt,
                 (SELECT COALESCE(SUM(sc3.caras + sc3.bonificacion), 0)
                  FROM solicitudCaras sc3
                  INNER JOIN catorcenas cat3 ON sc3.inicio_periodo >= cat3.fecha_inicio AND sc3.fin_periodo <= cat3.fecha_fin
                  WHERE sc3.idquote = ? AND ? BETWEEN cat3.fecha_inicio AND cat3.fecha_fin
-                   AND COALESCE(sc3.articulo, '') NOT LIKE 'IM-%' AND COALESCE(sc3.articulo, '') NOT LIKE 'ESP%' AND COALESCE(sc3.articulo, '') NOT LIKE 'ES-%' AND COALESCE(sc3.articulo, '') NOT LIKE '%-QR'
+                   AND COALESCE(sc3.articulo, '') NOT LIKE 'IM-%' AND COALESCE(sc3.articulo, '') NOT LIKE 'ESP%' AND COALESCE(sc3.articulo, '') NOT LIKE 'ES-%' AND COALESCE(sc3.articulo, '') NOT LIKE '%-QR' AND COALESCE(sc3.articulo, '') NOT REGEXP '^CF-?[0-9]'
                 ) as caras_esperadas`,
               solicitudId, campana.fecha_fin,
               solicitudId, campana.fecha_fin
@@ -1076,7 +1271,7 @@ export class CampanasController {
               FROM solicitudCaras sc
               INNER JOIN catorcenas cat ON sc.inicio_periodo >= cat.fecha_inicio AND sc.fin_periodo <= cat.fecha_fin
               WHERE sc.idquote = ?
-                AND COALESCE(sc.articulo, '') NOT LIKE 'IM-%' AND COALESCE(sc.articulo, '') NOT LIKE 'ESP%' AND COALESCE(sc.articulo, '') NOT LIKE 'ES-%' AND COALESCE(sc.articulo, '') NOT LIKE '%-QR'
+                AND COALESCE(sc.articulo, '') NOT LIKE 'IM-%' AND COALESCE(sc.articulo, '') NOT LIKE 'ESP%' AND COALESCE(sc.articulo, '') NOT LIKE 'ES-%' AND COALESCE(sc.articulo, '') NOT LIKE '%-QR' AND COALESCE(sc.articulo, '') NOT REGEXP '^CF-?[0-9]'
               ORDER BY cat.año, cat.numero_catorcena, sc.articulo`,
               solicitudId
             )
@@ -1329,12 +1524,13 @@ export class CampanasController {
               autorizacion_dcm: 'aprobado',
             },
           });
-          const bloquea = totalPend > 0 || totalCorr > 0 || (totalRech > 0 && totalAprob > 0);
+          // Cierre (Rechazada/Cancelada): SOLO bloquea con pendiente. Aprobado
+          // + rechazado + correccion se permiten en cualquier mezcla — feedback
+          // Jos 2026-09-11.
+          const bloquea = totalPend > 0;
           if (bloquea) {
             const partes: string[] = [];
             if (totalPend > 0) partes.push(`${totalPend} pendiente(s)`);
-            if (totalCorr > 0) partes.push(`${totalCorr} en correccion`);
-            if (totalRech > 0 && totalAprob > 0) partes.push(`${totalRech} rechazado(s) mezclado(s) con ${totalAprob} aprobado(s)`);
             res.status(400).json({
               success: false,
               error: `No se puede ${status === 'Cancelada' ? 'cancelar' : 'rechazar'} la campaña: hay circuitos que impiden el cierre — ${partes.join(', ')}. Resuelve los circuitos abiertos o mezclados antes de continuar.`,
@@ -1877,11 +2073,61 @@ export class CampanasController {
         // invertidas (caso BIG MIX cam 80060: SC quedó con ini=2026-09-01,
         // fin=2026-05-11). Ahora si no hay overlap, REEMPLAZAMOS completo con el
         // nuevo rango.
+        //
+        // Calendarios COMPARTIDOS: desde sep-2026 resolverCalendarioReserva reusa UNA fila
+        // de `calendario` por catorcena para TODAS las propuestas. Editar esa fila al recorrer
+        // una campaña movía las reservas de todas las demás: el buscador (lee el calendario)
+        // las veía libres y el candado (lee el sc) ocupadas — cal 1150/1151/1171, ~13.5K
+        // reservas fantasma (campaña 81908, 20-oct-2026). Por eso solo se ajusta un calendario
+        // PRIVADO de esta propuesta (legacy); las reservas en calendarios compartidos que
+        // quedan fuera del nuevo periodo las libera el candado anti-desfase de abajo.
         if (fechaInicio && fechaFin && cotizacion?.id_propuesta) {
+          // Las caras se filtran por slc.idquote = '<id_propuesta>' (texto, igual que la
+          // columna) para que use solicitudCaras_idquote_idx. Antes el join
+          // pr.id = slc.idquote comparaba INT con VARCHAR: MySQL no usaba el índice y
+          // recorría solicitudCaras/reservas completas → 504 en campañas grandes
+          // (81569 PROFUTURO, 80617 TELCEL 4,973 reservas, oct-2026).
+          const idquoteRecorrer = String(cotizacion.id_propuesta);
+          const calsCompartidos = await prisma.$queryRaw<{ id: number }[]>`
+            SELECT DISTINCT rs.calendario_id AS id
+            FROM reservas rs
+            INNER JOIN solicitudCaras slc ON slc.id = rs.solicitudCaras_id
+            WHERE slc.idquote = ${idquoteRecorrer}
+              AND rs.calendario_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM reservas ro
+                INNER JOIN solicitudCaras sco ON sco.id = ro.solicitudCaras_id
+                WHERE ro.calendario_id = rs.calendario_id
+                  AND sco.idquote <> slc.idquote
+              )
+          `;
+          const idsCompartidos = calsCompartidos.map((c) => Number(c.id));
+
+          // 4a. Calendarios PRIVADOS de esta campaña. Va antes que 4b porque el WHERE
+          // lee el periodo del sc ANTES de moverlo.
+          await prisma.$executeRaw`
+            UPDATE calendario cl
+            INNER JOIN reservas rs ON rs.calendario_id = cl.id
+            INNER JOIN solicitudCaras slc ON slc.id = rs.solicitudCaras_id
+            SET
+              cl.fecha_inicio = CASE
+                WHEN cl.fecha_fin < ${fechaInicio} OR cl.fecha_inicio > ${fechaFin}
+                  THEN ${fechaInicio}
+                ELSE GREATEST(cl.fecha_inicio, ${fechaInicio})
+              END,
+              cl.fecha_fin = CASE
+                WHEN cl.fecha_fin < ${fechaInicio} OR cl.fecha_inicio > ${fechaFin}
+                  THEN ${fechaFin}
+                ELSE LEAST(cl.fecha_fin, ${fechaFin})
+              END
+            WHERE slc.idquote = ${idquoteRecorrer}
+              AND (slc.inicio_periodo < ${fechaInicio} OR slc.fin_periodo > ${fechaFin})
+              ${idsCompartidos.length > 0 ? Prisma.sql`AND cl.id NOT IN (${Prisma.join(idsCompartidos)})` : Prisma.empty}
+          `;
+
+          // 4b. Periodo de los circuitos.
           await prisma.$executeRaw`
             UPDATE solicitudCaras slc
-            INNER JOIN propuesta pr ON pr.id = slc.idquote
-            INNER JOIN cotizacion ct ON ct.id_propuesta = pr.id
             INNER JOIN reservas rs ON rs.solicitudCaras_id = slc.id
             INNER JOIN calendario cl ON cl.id = rs.calendario_id
             SET
@@ -1894,18 +2140,8 @@ export class CampanasController {
                 WHEN slc.fin_periodo < ${fechaInicio} OR slc.inicio_periodo > ${fechaFin}
                   THEN ${fechaFin}
                 ELSE LEAST(slc.fin_periodo, ${fechaFin})
-              END,
-              cl.fecha_inicio = CASE
-                WHEN cl.fecha_fin < ${fechaInicio} OR cl.fecha_inicio > ${fechaFin}
-                  THEN ${fechaInicio}
-                ELSE GREATEST(cl.fecha_inicio, ${fechaInicio})
-              END,
-              cl.fecha_fin = CASE
-                WHEN cl.fecha_fin < ${fechaInicio} OR cl.fecha_inicio > ${fechaFin}
-                  THEN ${fechaFin}
-                ELSE LEAST(cl.fecha_fin, ${fechaFin})
               END
-            WHERE ct.id = ${cotizacionId}
+            WHERE slc.idquote = ${idquoteRecorrer}
               AND (slc.inicio_periodo < ${fechaInicio} OR slc.fin_periodo > ${fechaFin})
           `;
 
@@ -1920,11 +2156,9 @@ export class CampanasController {
           await prisma.$executeRaw`
             UPDATE reservas rs
             INNER JOIN solicitudCaras slc ON slc.id = rs.solicitudCaras_id
-            INNER JOIN propuesta pr ON pr.id = slc.idquote
-            INNER JOIN cotizacion ct ON ct.id_propuesta = pr.id
             INNER JOIN calendario cl ON cl.id = rs.calendario_id
             SET rs.deleted_at = NOW()
-            WHERE ct.id = ${cotizacionId}
+            WHERE slc.idquote = ${idquoteRecorrer}
               AND rs.deleted_at IS NULL
               AND (cl.fecha_inicio < slc.inicio_periodo OR cl.fecha_inicio > slc.fin_periodo)
           `;
@@ -1943,25 +2177,40 @@ export class CampanasController {
             SELECT rs.id AS id, i.codigo_unico AS codigo
             FROM reservas rs
             INNER JOIN solicitudCaras slc ON slc.id = rs.solicitudCaras_id
-            INNER JOIN propuesta pr ON pr.id = slc.idquote
-            INNER JOIN cotizacion ct ON ct.id_propuesta = pr.id
             LEFT JOIN espacio_inventario ei ON ei.id = rs.inventario_id
             INNER JOIN inventarios i ON i.id = COALESCE(ei.inventario_id, rs.inventario_id)
-            WHERE ct.id = ${cotizacionId}
+            WHERE slc.idquote = ${idquoteRecorrer}
               AND rs.deleted_at IS NULL
               AND rs.estatus IN ('Reservado','Bonificado','Vendido','Vendido bonificado','Con Arte','Sin Arte')
               AND (i.tradicional_digital IS NULL OR i.tradicional_digital <> 'Digital')
-              AND EXISTS (
-                SELECT 1 FROM reservas ro
-                INNER JOIN solicitudCaras sco ON sco.id = ro.solicitudCaras_id
-                LEFT JOIN espacio_inventario eio ON eio.id = ro.inventario_id
-                WHERE ro.deleted_at IS NULL
-                  AND ro.id <> rs.id
-                  AND sco.idquote <> slc.idquote
-                  AND ro.estatus IN ('Reservado','Bonificado','Vendido','Vendido bonificado','Con Arte','Sin Arte')
-                  AND COALESCE(eio.inventario_id, ro.inventario_id) = COALESCE(ei.inventario_id, rs.inventario_id)
-                  AND sco.inicio_periodo <= slc.fin_periodo
-                  AND sco.fin_periodo >= slc.inicio_periodo
+              -- Mismo match que COALESCE(eio.inventario_id, ro.inventario_id) = i.id, partido
+              -- en dos ramas para que usen idx_rsv_conflict / espacio_inventario.idx_inventario_id
+              -- (con el COALESCE MySQL recorría solicitudCaras por cada reserva).
+              AND (
+                EXISTS (
+                  SELECT 1 FROM reservas ro
+                  INNER JOIN solicitudCaras sco ON sco.id = ro.solicitudCaras_id
+                  WHERE ro.inventario_id = i.id
+                    AND NOT EXISTS (SELECT 1 FROM espacio_inventario e2 WHERE e2.id = ro.inventario_id AND e2.inventario_id IS NOT NULL)
+                    AND ro.deleted_at IS NULL
+                    AND ro.id <> rs.id
+                    AND sco.idquote <> slc.idquote
+                    AND ro.estatus IN ('Reservado','Bonificado','Vendido','Vendido bonificado','Con Arte','Sin Arte')
+                    AND sco.inicio_periodo <= slc.fin_periodo
+                    AND sco.fin_periodo >= slc.inicio_periodo
+                )
+                OR EXISTS (
+                  SELECT 1 FROM espacio_inventario eio
+                  INNER JOIN reservas ro ON ro.inventario_id = eio.id
+                  INNER JOIN solicitudCaras sco ON sco.id = ro.solicitudCaras_id
+                  WHERE eio.inventario_id = i.id
+                    AND ro.deleted_at IS NULL
+                    AND ro.id <> rs.id
+                    AND sco.idquote <> slc.idquote
+                    AND ro.estatus IN ('Reservado','Bonificado','Vendido','Vendido bonificado','Con Arte','Sin Arte')
+                    AND sco.inicio_periodo <= slc.fin_periodo
+                    AND sco.fin_periodo >= slc.inicio_periodo
+                )
               )
           `;
           if (colisionesRecorrer.length > 0) {
@@ -2049,7 +2298,30 @@ export class CampanasController {
             if (nombre !== undefined && nombre !== campanaActual.nombre) addC('Nombre', campanaActual.nombre, nombre);
             if (notas !== undefined) addC('Notas', '', notas || '');
             if (descripcion !== undefined) addC('Descripción', '', descripcion || '');
-            if (catorcenaInicioNum !== undefined || catorcenaFinNum !== undefined) addC('Período', '', 'modificado');
+            if (catorcenaInicioNum !== undefined || catorcenaFinNum !== undefined) {
+              // Historial: periodo ANTES→DESPUÉS para que el BI muestre el traslado.
+              // ANTES = fechas viejas de la campaña (campanaActual, aún en memoria);
+              // DESPUÉS = fechas nuevas calculadas (o la vieja si ese extremo no cambió).
+              const fmtP = (d?: Date | null): string => d ? `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}` : '';
+              const oldIni = (campanaActual as { fecha_inicio?: Date | null }).fecha_inicio ?? null;
+              const oldFin = (campanaActual as { fecha_fin?: Date | null }).fecha_fin ?? null;
+              const newIni = fechaInicio ?? oldIni;
+              const newFin = fechaFin ?? oldFin;
+              // Mostrar CATORCENA (no solo fechas, que confundían — feedback Jos):
+              // "Cat N/AAAA – Cat M/AAAA (fecha – fecha)".
+              const [cAI, cAF, cDI, cDF] = await Promise.all([
+                catorcenaLabel(oldIni), catorcenaLabel(oldFin),
+                catorcenaLabel(newIni), catorcenaLabel(newFin),
+              ]);
+              const rangoLabel = (ci: string, cf: string, di?: Date | null, df?: Date | null): string => {
+                const cats = ci && cf ? (ci === cf ? ci : `${ci} – ${cf}`) : '';
+                const fechas = `${fmtP(di)} – ${fmtP(df)}`;
+                return cats ? `${cats} (${fechas})` : fechas;
+              };
+              const periodoAntes = rangoLabel(cAI, cAF, oldIni, oldFin);
+              const periodoDespues = rangoLabel(cDI, cDF, newIni, newFin);
+              addC('Período', periodoAntes, periodoDespues || 'modificado');
+            }
             if (reservasSoltadasPorChoque > 0) addC('Reservas liberadas por choque', '', String(reservasSoltadasPorChoque));
             if (asignados !== undefined && asignados !== propuesta?.asignado) addC('Asignados', propuesta?.asignado, asignados);
             if (IMU !== undefined) addC('IMU', '', IMU ? 'Sí' : 'No');
@@ -2122,13 +2394,28 @@ export class CampanasController {
       const creacionDesde = (modoHistorial === 'creacion' ? fechaDesde : '') || (req.query.creacionDesde as string);
       const creacionHasta = (modoHistorial === 'creacion' ? fechaHasta : '') || (req.query.creacionHasta as string);
       const excludeRechazadas = req.query.excludeRechazadas === 'true';
+      // Universo explícito de campañas (ids). Lo manda el front cuando aplica
+      // filtros en cliente (avanzados, catorcena de inicio, incompletas) para
+      // que inversión y posteo cuadren con lo que lista. Llega por body (POST)
+      // para no reventar el límite de URL con cientos de ids, o por query CSV.
+      const idsRaw = (req.body && Array.isArray(req.body.ids)) ? req.body.ids : (req.query.ids as string | undefined);
+      const ids: number[] | null = idsRaw === undefined || idsRaw === null
+        ? null
+        : (Array.isArray(idsRaw) ? idsRaw : String(idsRaw).split(','))
+            .map((v: unknown) => parseInt(String(v), 10))
+            .filter((n: number) => Number.isInteger(n) && n > 0);
 
       const userId = req.user?.userId;
       const userRol = req.user?.rol || '';
+      // Filtro por autorización de circuitos — mismo contrato que getAll.
+      const autorizacionKeys = parseAutorizacionFiltro(req.query.autorizacion);
+      const estatusValorLista = parseEstatusValorLista(estatusValor);
 
       const cacheKey = CACHE_KEYS.CAMPANAS_STATS(JSON.stringify({
         u: userId, status, search, yearInicio, yearFin, catorcenaInicio, catorcenaFin, tipoPeriodo,
-        cambioEstatusDesde, cambioEstatusHasta, creacionDesde, creacionHasta, estatusValor, excludeRechazadas
+        cambioEstatusDesde, cambioEstatusHasta, creacionDesde, creacionHasta, estatusValor, excludeRechazadas,
+        ids: ids ? [...ids].sort((a, b) => a - b) : undefined,
+        autorizacion: autorizacionKeys,
       }));
       const cached = cache.get<any>(cacheKey);
       if (cached) {
@@ -2136,22 +2423,45 @@ export class CampanasController {
         return;
       }
 
+      // Rango de fechas del filtro de catorcena — para prorratear la inversión
+      // y el posteo por días de solape, EXACTAMENTE como getAll (`inversion_filtrada`).
+      let filterFechaInicio: Date | null = null;
+      let filterFechaFin: Date | null = null;
+      if (yearInicio && yearFin && catorcenaInicio && catorcenaFin) {
+        const [catIniData, catFinData] = await Promise.all([
+          prisma.catorcenas.findFirst({ where: { a_o: Number(yearInicio), numero_catorcena: Number(catorcenaInicio) } }),
+          prisma.catorcenas.findFirst({ where: { a_o: Number(yearFin), numero_catorcena: Number(catorcenaFin) } }),
+        ]);
+        if (catIniData && catFinData) {
+          filterFechaInicio = catIniData.fecha_inicio;
+          filterFechaFin = catFinData.fecha_fin;
+        }
+      }
+      const emptyStats = {
+        total: 0, activas: 0, inactivas: 0, byStatus: {}, conAps: 0, sinAps: 0,
+        montoTotal: 0,
+        posteo: { pendientes: { count: 0, monto: 0 }, posteadas: { count: 0, monto: 0 }, total: { count: 0, monto: 0 } },
+      };
+      if (ids && ids.length === 0) {
+        res.json({ success: true, data: emptyStats });
+        return;
+      }
+
       const conditions: string[] = ['cm.id IS NOT NULL'];
       const params: (string | number)[] = [];
 
-      if (excludeRechazadas) {
-        if (status && status !== 'Rechazada' && status !== 'Cancelada') {
-          conditions.push('cm.status = ?');
-          params.push(status);
-        } else {
-          conditions.push("cm.status != 'inactiva'");
-        }
-        conditions.push("cm.status NOT IN ('Rechazada', 'Cancelada')");
-      } else if (status) {
-        conditions.push('cm.status = ?');
-        params.push(status);
-      } else {
+      // Multiselect (CSV); con `autorizacion` el IN va en OR más abajo (igual que getAll).
+      const statusLista = parseStatusLista(status)
+        .filter(s => !excludeRechazadas || (s !== 'Rechazada' && s !== 'Cancelada'));
+      const statusEnOr = autorizacionKeys.length > 0;
+      if (statusLista.length > 0 && !statusEnOr) {
+        conditions.push(`cm.status IN (${statusLista.map(() => '?').join(',')})`);
+        params.push(...statusLista);
+      } else if (!statusLista.includes('inactiva')) {
         conditions.push("cm.status != 'inactiva'");
+      }
+      if (excludeRechazadas) {
+        conditions.push("cm.status NOT IN ('Rechazada', 'Cancelada')");
       }
 
       if (tipoPeriodo && tipoPeriodo !== 'todas') {
@@ -2159,86 +2469,34 @@ export class CampanasController {
         params.push(tipoPeriodo);
       }
 
-      if (search) {
-        // Tokenización por '|' + OR entre tags y entre campos. Permite sumar
-        // términos (ej. "walmart|paramount" devuelve ambos). Se preserva la
-        // búsqueda por codigo_unico de inventarios (pre-query) para términos largos.
-        const phrases = search.split('|').map(p => p.trim()).filter(Boolean);
-        const numericTerms = phrases.filter(t => !isNaN(parseInt(t)) && String(parseInt(t)) === t);
-        const textTerms = phrases.filter(t => isNaN(parseInt(t)) || String(parseInt(t)) !== t);
-
-        const orClauses: string[] = [];
-
-        if (numericTerms.length > 0) {
-          // Buscar SOLO por cm.id en el listado de campañas. Antes incluía
-          // ct.id_propuesta como OR — en los 68 casos con desfase de IDs,
-          // teclear un prop.id devolvía la cm asociada (con un cm.id distinto),
-          // confundiendo a tráfico/asesoras. Si el usuario quiere buscar por
-          // id propuesta, debe usar la pantalla de Propuestas.
-          orClauses.push(`cm.id IN (${numericTerms.map(() => '?').join(',')})`);
-          params.push(...numericTerms.map(t => parseInt(t)));
-        }
-
-        for (const term of textTerms) {
-          const searchPattern = `%${term}%`;
-          let searchClause = `(cm.nombre LIKE ? OR COALESCE(s.marca_nombre, cl.T2_U_Marca) LIKE ? OR cl.T0_U_RazonSocial LIKE ? OR cl.CUIC LIKE ?`;
-          params.push(searchPattern, searchPattern, searchPattern, searchPattern);
-
-          if (term.length > 3) {
-            const invMatchRows = await prisma.$queryRawUnsafe<{ id: number }[]>(
-              `SELECT id FROM inventarios WHERE codigo_unico LIKE ? LIMIT 200`,
-              searchPattern
-            );
-
-            if (invMatchRows.length > 0) {
-              const invMatchIds = invMatchRows.map(r => r.id);
-              const phInv = invMatchIds.map(() => '?').join(',');
-              const scRows = await prisma.$queryRawUnsafe<{ idquote: string | null }[]>(
-                `SELECT DISTINCT sc.idquote
-                 FROM espacio_inventario ei
-                 INNER JOIN reservas rsv ON rsv.inventario_id = ei.id AND rsv.deleted_at IS NULL
-                 INNER JOIN solicitudCaras sc ON sc.id = rsv.solicitudCaras_id
-                 WHERE ei.inventario_id IN (${phInv})`,
-                ...invMatchIds
-              );
-              const propIdsByInv = scRows.map(r => Number(r.idquote)).filter(Boolean);
-              if (propIdsByInv.length > 0) {
-                const phPr = propIdsByInv.map(() => '?').join(',');
-                const campRows = await prisma.$queryRawUnsafe<{ id: number }[]>(
-                  `SELECT DISTINCT cm.id
-                   FROM cotizacion ct
-                   INNER JOIN campania cm ON cm.cotizacion_id = ct.id
-                   WHERE ct.id_propuesta IN (${phPr})`,
-                  ...propIdsByInv
-                );
-                if (campRows.length > 0) {
-                  const phCm = campRows.map(() => '?').join(',');
-                  searchClause += ` OR cm.id IN (${phCm})`;
-                  params.push(...campRows.map(c => c.id));
-                }
-              }
-            }
-          }
-          searchClause += ')';
-          orClauses.push(searchClause);
-        }
-
-        if (orClauses.length > 0) {
-          conditions.push(`(${orClauses.join(' OR ')})`);
-        }
-      }
+      const searchCondition = await buildCampanaSearchCondition(search, params);
+      if (searchCondition) conditions.push(searchCondition);
 
       // Filtros por historial (cambio de estatus / creacion) en rango de fechas.
       // Mismo EXISTS que getAll: si los KPIs no lo aplican, el total se queda en
       // el universo sin filtrar y no cuadra con el listado.
       const endOfDayStr = (s: string): string => `${s} 23:59:59`;
       if (cambioEstatusDesde || cambioEstatusHasta) {
-        let sub = `EXISTS (SELECT 1 FROM historial h_ce WHERE h_ce.ref_id = cm.id AND h_ce.tipo = 'Campaña' AND h_ce.accion = 'Cambio de estado'`;
-        if (cambioEstatusDesde) { sub += ` AND h_ce.fecha_hora >= ?`; params.push(cambioEstatusDesde); }
-        if (cambioEstatusHasta) { sub += ` AND h_ce.fecha_hora <= ?`; params.push(endOfDayStr(cambioEstatusHasta)); }
-        if (estatusValor) { sub += ` AND h_ce.detalles LIKE ?`; params.push(`%"despues":"${estatusValor}"%`); }
-        sub += `)`;
-        conditions.push(sub);
+        // "Cambió a ..." es multiselect: OR entre estatus de la entidad (EXISTS
+        // sobre "Cambio de estado") y estatus de autorización de circuitos
+        // (historial de autorización de la propuesta; ver utils/autorizacionFiltro).
+        // Sin selección, cualquier cambio de estado en el rango.
+        const ors: string[] = [];
+        if (estatusValorLista.estatus.length > 0 || estatusValorLista.auth.length === 0) {
+          let sub = `EXISTS (SELECT 1 FROM historial h_ce WHERE h_ce.ref_id = cm.id AND h_ce.tipo = 'Campaña' AND h_ce.accion = 'Cambio de estado'`;
+          if (cambioEstatusDesde) { sub += ` AND h_ce.fecha_hora >= ?`; params.push(cambioEstatusDesde); }
+          if (cambioEstatusHasta) { sub += ` AND h_ce.fecha_hora <= ?`; params.push(endOfDayStr(cambioEstatusHasta)); }
+          const d = sqlDetallesDespuesEn('h_ce.detalles', estatusValorLista.estatus);
+          if (d.sql) { sub += ` AND ${d.sql}`; params.push(...d.params); }
+          sub += `)`;
+          ors.push(sub);
+        }
+        if (estatusValorLista.auth.length > 0) {
+          const sub = sqlPropuestasConCambioAutorizacion(estatusValorLista.auth, cambioEstatusDesde, cambioEstatusHasta);
+          ors.push(`ct.id_propuesta IN (${sub.sql})`);
+          params.push(...(sub.params as (string | number)[]));
+        }
+        conditions.push(ors.length === 1 ? ors[0] : `(${ors.join(' OR ')})`);
       }
       if (creacionDesde || creacionHasta) {
         let sub = `EXISTS (SELECT 1 FROM historial h_cr WHERE h_cr.ref_id = cm.id AND h_cr.tipo = 'Campaña' AND h_cr.accion IN ('Creación','Creacion','Inicio')`;
@@ -2246,6 +2504,18 @@ export class CampanasController {
         if (creacionHasta) { sub += ` AND h_cr.fecha_hora <= ?`; params.push(endOfDayStr(creacionHasta)); }
         sub += `)`;
         conditions.push(sub);
+      }
+
+      // Filtro por autorización de circuitos (mismo EXISTS y recorte por
+      // periodo que getAll) para que los KPIs cuadren con el listado.
+      if (autorizacionKeys.length > 0) {
+        const ex = sqlStatusOAutorizacion('cm.status', statusLista, sqlExisteCaraConAutorizacion(
+          autorizacionKeys,
+          'ct.id_propuesta',
+          periodoDesdeFiltro(filterFechaInicio && filterFechaFin ? { inicio: filterFechaInicio, fin: filterFechaFin } : null, yearInicio, yearFin),
+        ));
+        conditions.push(ex.sql);
+        params.push(...(ex.params as (string | number)[]));
       }
 
       if (yearInicio && yearFin) {
@@ -2265,13 +2535,17 @@ export class CampanasController {
         const teamIds = hasTeamVisibility(userRol) ? await getTeamMemberIds(prisma, userId) : undefined;
         const visibleIds = await getVisibleCampanaIds(prisma, userId, teamIds);
         if (visibleIds.length === 0) {
-          const emptyResponse = { success: true, data: { total: 0, activas: 0, inactivas: 0, byStatus: {}, conAps: 0, sinAps: 0 } };
-          res.json(emptyResponse);
+          res.json({ success: true, data: emptyStats });
           return;
         }
         const visiblePh = visibleIds.map(() => '?').join(',');
         conditions.push(`cm.id IN (${visiblePh})`);
         params.push(...visibleIds);
+      }
+
+      if (ids) {
+        conditions.push(`cm.id IN (${ids.map(() => '?').join(',')})`);
+        params.push(...ids);
       }
 
       const whereClause = conditions.join(' AND ');
@@ -2316,6 +2590,66 @@ export class CampanasController {
         conAps += Number(row.con_aps);
       }
 
+      // Inversión total y estado de POST a SAP sobre el MISMO universo de
+      // campañas (mismo whereClause). La inversión por campaña se calcula con
+      // la misma query que getAll (SUM(sc.costo) por propuesta, prorrateada
+      // por días de solape si hay filtro de catorcena), así el KPI cuadra con
+      // la sumatoria de la columna Inversión del listado, con o sin filtro.
+      // Dos campañas que comparten propuesta suman cada una (igual que en la
+      // tabla, donde cada fila muestra su inversión).
+      const idRows = await prisma.$queryRawUnsafe<Array<{ id: number; propuesta_id: number | null }>>(`
+        SELECT /*+ MAX_EXECUTION_TIME(30000) */ cm.id, ct.id_propuesta AS propuesta_id
+        FROM campania cm
+        LEFT JOIN cliente cl ON cm.cliente_id = cl.id
+        LEFT JOIN cotizacion ct ON ct.id = cm.cotizacion_id
+        LEFT JOIN propuesta pr ON pr.id = ct.id_propuesta
+        LEFT JOIN solicitud s ON s.id = pr.solicitud_id
+        WHERE ${whereClause}
+      `, ...params);
+      const campaniaIds = idRows.map((r) => Number(r.id));
+      const propuestaIds = Array.from(new Set(
+        idRows.map((r) => Number(r.propuesta_id)).filter((n) => Number.isInteger(n) && n > 0)
+      ));
+
+      const usarFiltroC = !!(filterFechaInicio && filterFechaFin);
+      const inversionQuery = propuestaIds.length === 0
+        ? null
+        : (usarFiltroC
+          ? `SELECT pr.id as propuesta_id,
+                    COALESCE(SUM(
+                      sc.costo
+                      * (DATEDIFF(LEAST(sc.fin_periodo, ?), GREATEST(sc.inicio_periodo, ?)) + 1)
+                      / (DATEDIFF(sc.fin_periodo, sc.inicio_periodo) + 1)
+                    ), 0) as inversion_filtrada
+             FROM propuesta pr
+             LEFT JOIN solicitudCaras sc ON sc.idquote = CAST(pr.id AS CHAR) COLLATE utf8mb4_unicode_ci
+               AND sc.inicio_periodo <= ?
+               AND sc.fin_periodo >= ?
+             WHERE pr.id IN (${propuestaIds.map(() => '?').join(',')})
+             GROUP BY pr.id`
+          : `SELECT pr.id as propuesta_id,
+                    COALESCE(SUM(sc.costo), 0) as inversion_filtrada
+             FROM propuesta pr
+             LEFT JOIN solicitudCaras sc ON sc.idquote = CAST(pr.id AS CHAR) COLLATE utf8mb4_unicode_ci
+             WHERE pr.id IN (${propuestaIds.map(() => '?').join(',')})
+             GROUP BY pr.id`);
+      const inversionParams = usarFiltroC
+        ? [filterFechaFin, filterFechaInicio, filterFechaFin, filterFechaInicio, ...propuestaIds]
+        : [...propuestaIds];
+
+      const [inversionData, posteo] = await Promise.all([
+        inversionQuery
+          ? prisma.$queryRawUnsafe<{ propuesta_id: number; inversion_filtrada: number }[]>(inversionQuery, ...inversionParams)
+          : Promise.resolve([] as { propuesta_id: number; inversion_filtrada: number }[]),
+        computePosteoStats({ fi: filterFechaInicio, ff: filterFechaFin, campaniaIds }),
+      ]);
+      const inversionMap = new Map(inversionData.map((p) => [Number(p.propuesta_id), Number(p.inversion_filtrada) || 0]));
+      let montoTotal = 0;
+      for (const r of idRows) {
+        montoTotal += inversionMap.get(Number(r.propuesta_id)) ?? 0;
+      }
+      montoTotal = Math.round(montoTotal * 100) / 100;
+
       const response = {
         success: true,
         data: {
@@ -2325,6 +2659,8 @@ export class CampanasController {
           byStatus,
           conAps,
           sinAps: total - conAps,
+          montoTotal,
+          posteo,
         },
       };
 
@@ -2420,6 +2756,20 @@ export class CampanasController {
         carasEnriched = carasEnriched.map((c: any) => ({ ...c, pendiente_eliminacion: pendSet.has(Number(c.id)) }));
       }
 
+      // Etapa visual del filtro DG (mismo criterio que propuestas.controller:970).
+      // Si la campaña tiene una tarea 'Filtro Autorización DG' abierta (gerente
+      // comercial aun revisando), el front pinta un embudo ambar junto al "Pend. DG"
+      // para distinguirlo del rojo normal (que corresponde al director general).
+      const filtroDgAbierto = await prisma.tareas.count({
+        where: {
+          campania_id: campanaId,
+          tipo: 'Filtro Autorización DG',
+          estatus: { in: ['Pendiente', 'En proceso', 'En Proceso'] },
+        },
+      });
+      const enFiltroDg = filtroDgAbierto > 0;
+      carasEnriched = carasEnriched.map((c: any) => ({ ...c, en_filtro_dg: enFiltroDg }));
+
       const carasSerializable = serializeBigInt(carasEnriched);
 
       res.json({
@@ -2491,6 +2841,8 @@ export class CampanasController {
           MAX(sc.tipo) as tipo_medio,
           MAX(sc.inicio_periodo) as inicio_periodo,
           MAX(sc.fin_periodo) as fin_periodo,
+          MAX(sc.hora_inicio) as hora_inicio,
+          MAX(sc.hora_fin) as hora_fin,
           MAX(sc.formato) as formato,
           COALESCE(MAX(sc.tarifa_publica), MIN(i.tarifa_publica), 0) as tarifa_publica_sc,
           COALESCE(MAX(sc.costo / NULLIF(sc.caras, 0)), 0) as tarifa_bruta_sc,
@@ -2500,8 +2852,8 @@ export class CampanasController {
           cat.numero_catorcena,
           cat.año as anio_catorcena,
           CAST(COUNT(DISTINCT rsv.id) AS UNSIGNED) AS caras_totales,
-          CAST(SUM(CASE WHEN rsv.estatus IN ('Bonificado', 'Vendido bonificado') OR sc.articulo LIKE 'BF%' OR sc.articulo LIKE 'CF%' THEN 1 ELSE 0 END) AS UNSIGNED) AS caras_bonificadas,
-          CAST(SUM(CASE WHEN rsv.estatus NOT IN ('Bonificado', 'Vendido bonificado') AND sc.articulo NOT LIKE 'BF%' AND sc.articulo NOT LIKE 'CF%' THEN 1 ELSE 0 END) AS UNSIGNED) AS caras_renta
+          CAST(SUM(CASE WHEN rsv.estatus IN ('Bonificado', 'Vendido bonificado') OR sc.articulo LIKE 'BF%' OR (sc.articulo LIKE 'CF%' AND sc.articulo NOT REGEXP '^CF-?[0-9]') THEN 1 ELSE 0 END) AS UNSIGNED) AS caras_bonificadas,
+          CAST(SUM(CASE WHEN rsv.estatus NOT IN ('Bonificado', 'Vendido bonificado') AND sc.articulo NOT LIKE 'BF%' AND (sc.articulo NOT LIKE 'CF%' OR sc.articulo REGEXP '^CF-?[0-9]') THEN 1 ELSE 0 END) AS UNSIGNED) AS caras_renta
         FROM solicitudCaras sc
           INNER JOIN reservas rsv ON rsv.solicitudCaras_id = sc.id AND rsv.deleted_at IS NULL
           INNER JOIN espacio_inventario epIn ON epIn.id = rsv.inventario_id
@@ -2548,6 +2900,8 @@ export class CampanasController {
           sc.tipo as tipo_medio,
           sc.inicio_periodo as inicio_periodo,
           sc.fin_periodo as fin_periodo,
+          sc.hora_inicio as hora_inicio,
+          sc.hora_fin as hora_fin,
           sc.formato as formato,
           COALESCE(sc.tarifa_publica, 0) as tarifa_publica_sc,
           COALESCE(sc.costo / NULLIF(sc.caras, 0), 0) as tarifa_bruta_sc,
@@ -2561,11 +2915,17 @@ export class CampanasController {
           cat.año as anio_catorcena,
           sc.caras AS caras_totales
         FROM solicitudCaras sc
+          -- La reserva VIRTUAL de IM (inventario_id = 0) SIN APS —posteada y luego
+          -- desposteada— se ignora para la visibilidad: si contara como "ya tiene
+          -- reserva", la IM desposteada no salía ni en Sin APS ni en Con APS y no se
+          -- le podía re-asignar APS (ticket #599 / campaña 81060). assignAPS hace
+          -- UPDATE de esa reserva virtual al re-asignar, no crea duplicado.
           LEFT JOIN reservas rsv ON rsv.solicitudCaras_id = sc.id AND rsv.deleted_at IS NULL
+            AND NOT (rsv.inventario_id = 0 AND (rsv.APS IS NULL OR rsv.APS = 0))
           LEFT JOIN catorcenas cat ON sc.inicio_periodo BETWEEN cat.fecha_inicio AND cat.fecha_fin
         WHERE
           sc.idquote = ?
-          AND (UPPER(sc.articulo) LIKE 'IM%' OR UPPER(sc.articulo) LIKE 'ESP%' OR UPPER(sc.articulo) LIKE 'ES-%')
+          AND (UPPER(sc.articulo) LIKE 'IM%' OR UPPER(sc.articulo) LIKE 'ESP%' OR UPPER(sc.articulo) LIKE 'ES-%' OR UPPER(sc.articulo) REGEXP '^CF-?[0-9]')
           AND rsv.id IS NULL
       `;
 
@@ -2833,7 +3193,7 @@ export class CampanasController {
           INNER JOIN reservas rsv ON rsv.solicitudCaras_id = sc.id AND rsv.deleted_at IS NULL AND rsv.inventario_id = 0
         WHERE
           sc.idquote = ?
-          AND (UPPER(sc.articulo) LIKE 'IM%' OR UPPER(sc.articulo) LIKE 'ESP%' OR UPPER(sc.articulo) LIKE 'ES-%')
+          AND (UPPER(sc.articulo) LIKE 'IM%' OR UPPER(sc.articulo) LIKE 'ESP%' OR UPPER(sc.articulo) LIKE 'ES-%' OR UPPER(sc.articulo) REGEXP '^CF-?[0-9]')
           AND rsv.APS IS NOT NULL
           AND rsv.APS > 0
         GROUP BY sc.id
@@ -3063,6 +3423,8 @@ export class CampanasController {
           MAX(sc.tipo) as tipo_medio,
           MAX(sc.inicio_periodo) as inicio_periodo,
           MAX(sc.fin_periodo) as fin_periodo,
+          MAX(sc.hora_inicio) as hora_inicio,
+          MAX(sc.hora_fin) as hora_fin,
           MAX(sc.formato) as formato,
           COALESCE(MAX(sc.tarifa_publica), MIN(i.tarifa_publica), 0) as tarifa_publica_sc,
           COALESCE(MAX(sc.costo / NULLIF(sc.caras, 0)), 0) as tarifa_bruta_sc,
@@ -3072,8 +3434,8 @@ export class CampanasController {
           cat.numero_catorcena,
           cat.año as anio_catorcena,
           CAST(COUNT(DISTINCT rsv.id) AS UNSIGNED) AS caras_totales,
-          CAST(SUM(CASE WHEN rsv.estatus IN ('Bonificado', 'Vendido bonificado') OR sc.articulo LIKE 'BF%' OR sc.articulo LIKE 'CF%' THEN 1 ELSE 0 END) AS UNSIGNED) AS caras_bonificadas,
-          CAST(SUM(CASE WHEN rsv.estatus NOT IN ('Bonificado', 'Vendido bonificado') AND sc.articulo NOT LIKE 'BF%' AND sc.articulo NOT LIKE 'CF%' THEN 1 ELSE 0 END) AS UNSIGNED) AS caras_renta,
+          CAST(SUM(CASE WHEN rsv.estatus IN ('Bonificado', 'Vendido bonificado') OR sc.articulo LIKE 'BF%' OR (sc.articulo LIKE 'CF%' AND sc.articulo NOT REGEXP '^CF-?[0-9]') THEN 1 ELSE 0 END) AS UNSIGNED) AS caras_bonificadas,
+          CAST(SUM(CASE WHEN rsv.estatus NOT IN ('Bonificado', 'Vendido bonificado') AND sc.articulo NOT LIKE 'BF%' AND (sc.articulo NOT LIKE 'CF%' OR sc.articulo REGEXP '^CF-?[0-9]') THEN 1 ELSE 0 END) AS UNSIGNED) AS caras_renta,
           0 as aps
         FROM inventarios i
           INNER JOIN espacio_inventario epIn ON i.id = epIn.inventario_id
@@ -3132,8 +3494,8 @@ export class CampanasController {
           MAX(sc.inicio_periodo) as inicio_periodo,
           MAX(sc.fin_periodo) as fin_periodo,
           CAST(COUNT(DISTINCT rsv.id) AS UNSIGNED) AS caras_totales,
-          CAST(SUM(CASE WHEN rsv.estatus IN ('Bonificado', 'Vendido bonificado') OR sc.articulo LIKE 'BF%' OR sc.articulo LIKE 'CF%' THEN 1 ELSE 0 END) AS UNSIGNED) AS caras_bonificadas,
-          CAST(SUM(CASE WHEN rsv.estatus NOT IN ('Bonificado', 'Vendido bonificado') AND sc.articulo NOT LIKE 'BF%' AND sc.articulo NOT LIKE 'CF%' THEN 1 ELSE 0 END) AS UNSIGNED) AS caras_renta,
+          CAST(SUM(CASE WHEN rsv.estatus IN ('Bonificado', 'Vendido bonificado') OR sc.articulo LIKE 'BF%' OR (sc.articulo LIKE 'CF%' AND sc.articulo NOT REGEXP '^CF-?[0-9]') THEN 1 ELSE 0 END) AS UNSIGNED) AS caras_bonificadas,
+          CAST(SUM(CASE WHEN rsv.estatus NOT IN ('Bonificado', 'Vendido bonificado') AND sc.articulo NOT LIKE 'BF%' AND (sc.articulo NOT LIKE 'CF%' OR sc.articulo REGEXP '^CF-?[0-9]') THEN 1 ELSE 0 END) AS UNSIGNED) AS caras_renta,
           MAX(rsv.arte_aprobado) as arte_aprobado,
           MIN(rsv.instalado) as instalado,
           MAX(sc.formato) as formato,
@@ -3202,6 +3564,8 @@ export class CampanasController {
           sc.tipo as tipo_medio,
           sc.inicio_periodo as inicio_periodo,
           sc.fin_periodo as fin_periodo,
+          sc.hora_inicio as hora_inicio,
+          sc.hora_fin as hora_fin,
           sc.formato as formato,
           COALESCE(sc.tarifa_publica, 0) as tarifa_publica_sc,
           COALESCE(sc.costo / NULLIF(sc.caras, 0), 0) as tarifa_bruta_sc,
@@ -3218,11 +3582,15 @@ export class CampanasController {
         FROM solicitudCaras sc
           INNER JOIN cotizacion ct ON sc.idquote = CAST(ct.id_propuesta AS CHAR) COLLATE utf8mb4_unicode_ci
           INNER JOIN campania cm ON cm.cotizacion_id = ct.id
+          -- Igual que el imQuery de getInventarioReservado: la reserva virtual de IM
+          -- (inventario_id = 0) sin APS no cuenta como "ya tiene reserva" (IM desposteada
+          -- debe volver a salir en Sin APS — ticket #599 / campaña 81060).
           LEFT JOIN reservas rsv ON rsv.solicitudCaras_id = sc.id AND rsv.deleted_at IS NULL
+            AND NOT (rsv.inventario_id = 0 AND (rsv.APS IS NULL OR rsv.APS = 0))
           LEFT JOIN catorcenas cat ON sc.inicio_periodo BETWEEN cat.fecha_inicio AND cat.fecha_fin
         WHERE
           cm.id IN (${placeholders})
-          AND (UPPER(sc.articulo) LIKE 'IM%' OR UPPER(sc.articulo) LIKE 'ESP%' OR UPPER(sc.articulo) LIKE 'ES-%')
+          AND (UPPER(sc.articulo) LIKE 'IM%' OR UPPER(sc.articulo) LIKE 'ESP%' OR UPPER(sc.articulo) LIKE 'ES-%' OR UPPER(sc.articulo) REGEXP '^CF-?[0-9]')
           AND rsv.id IS NULL
       `;
 
@@ -3276,7 +3644,7 @@ export class CampanasController {
           INNER JOIN reservas rsv ON rsv.solicitudCaras_id = sc.id AND rsv.deleted_at IS NULL AND rsv.inventario_id = 0
         WHERE
           cm.id IN (${placeholders})
-          AND (UPPER(sc.articulo) LIKE 'IM%' OR UPPER(sc.articulo) LIKE 'ESP%' OR UPPER(sc.articulo) LIKE 'ES-%')
+          AND (UPPER(sc.articulo) LIKE 'IM%' OR UPPER(sc.articulo) LIKE 'ESP%' OR UPPER(sc.articulo) LIKE 'ES-%' OR UPPER(sc.articulo) REGEXP '^CF-?[0-9]')
           AND rsv.APS IS NOT NULL
           AND rsv.APS > 0
         GROUP BY cm.id, sc.id
@@ -3473,6 +3841,9 @@ export class CampanasController {
       const catorcenaFin = req.query.catorcenaFin ? parseInt(req.query.catorcenaFin as string) : undefined;
       const tipoPeriodo = req.query.tipoPeriodo as string;
       const excludeRechazadas = req.query.excludeRechazadas === 'true';
+      // Mismo filtro de Status (multiselect) + autorización de circuitos que getAll,
+      // para que el export salga con lo que lista la vista.
+      const autorizacionKeys = parseAutorizacionFiltro(req.query.autorizacion);
 
       // Build WHERE conditions (same as getAll)
       const conditions: string[] = ['cm.id IS NOT NULL'];
@@ -3480,19 +3851,17 @@ export class CampanasController {
       let filterFechaInicio: Date | null = null;
       let filterFechaFin: Date | null = null;
 
-      if (excludeRechazadas) {
-        if (status && status !== 'Rechazada' && status !== 'Cancelada') {
-          conditions.push('cm.status = ?');
-          params.push(status);
-        } else {
-          conditions.push("cm.status != 'inactiva'");
-        }
-        conditions.push("cm.status NOT IN ('Rechazada', 'Cancelada')");
-      } else if (status) {
-        conditions.push('cm.status = ?');
-        params.push(status);
-      } else {
+      const statusLista = parseStatusLista(status)
+        .filter(s => !excludeRechazadas || (s !== 'Rechazada' && s !== 'Cancelada'));
+      const statusEnOr = autorizacionKeys.length > 0;
+      if (statusLista.length > 0 && !statusEnOr) {
+        conditions.push(`cm.status IN (${statusLista.map(() => '?').join(',')})`);
+        params.push(...statusLista);
+      } else if (!statusLista.includes('inactiva')) {
         conditions.push("cm.status != 'inactiva'");
+      }
+      if (excludeRechazadas) {
+        conditions.push("cm.status NOT IN ('Rechazada', 'Cancelada')");
       }
 
       if (tipoPeriodo && tipoPeriodo !== 'todas') {
@@ -3500,74 +3869,8 @@ export class CampanasController {
         params.push(tipoPeriodo);
       }
 
-      if (search) {
-        // Tokenización por '|' + OR entre tags y entre campos. Permite sumar
-        // términos (ej. "walmart|paramount" devuelve ambos). Se preserva la
-        // búsqueda por codigo_unico de inventarios (pre-query) para términos largos.
-        const phrases = search.split('|').map(p => p.trim()).filter(Boolean);
-        const numericTerms = phrases.filter(t => !isNaN(parseInt(t)) && String(parseInt(t)) === t);
-        const textTerms = phrases.filter(t => isNaN(parseInt(t)) || String(parseInt(t)) !== t);
-
-        const orClauses: string[] = [];
-
-        if (numericTerms.length > 0) {
-          // Buscar SOLO por cm.id en el listado de campañas. Antes incluía
-          // ct.id_propuesta como OR — en los 68 casos con desfase de IDs,
-          // teclear un prop.id devolvía la cm asociada (con un cm.id distinto),
-          // confundiendo a tráfico/asesoras. Si el usuario quiere buscar por
-          // id propuesta, debe usar la pantalla de Propuestas.
-          orClauses.push(`cm.id IN (${numericTerms.map(() => '?').join(',')})`);
-          params.push(...numericTerms.map(t => parseInt(t)));
-        }
-
-        for (const term of textTerms) {
-          const searchPattern = `%${term}%`;
-          let searchClause = `(cm.nombre LIKE ? OR COALESCE(s.marca_nombre, cl.T2_U_Marca) LIKE ? OR cl.T0_U_RazonSocial LIKE ? OR cl.CUIC LIKE ?`;
-          params.push(searchPattern, searchPattern, searchPattern, searchPattern);
-
-          if (term.length > 3) {
-            const invMatchRows = await prisma.$queryRawUnsafe<{ id: number }[]>(
-              `SELECT id FROM inventarios WHERE codigo_unico LIKE ? LIMIT 200`,
-              searchPattern
-            );
-
-            if (invMatchRows.length > 0) {
-              const invMatchIds = invMatchRows.map(r => r.id);
-              const phInv = invMatchIds.map(() => '?').join(',');
-              const scRows = await prisma.$queryRawUnsafe<{ idquote: string | null }[]>(
-                `SELECT DISTINCT sc.idquote
-                 FROM espacio_inventario ei
-                 INNER JOIN reservas rsv ON rsv.inventario_id = ei.id AND rsv.deleted_at IS NULL
-                 INNER JOIN solicitudCaras sc ON sc.id = rsv.solicitudCaras_id
-                 WHERE ei.inventario_id IN (${phInv})`,
-                ...invMatchIds
-              );
-              const propIdsByInv = scRows.map(r => Number(r.idquote)).filter(Boolean);
-              if (propIdsByInv.length > 0) {
-                const phPr = propIdsByInv.map(() => '?').join(',');
-                const campRows = await prisma.$queryRawUnsafe<{ id: number }[]>(
-                  `SELECT DISTINCT cm.id
-                   FROM cotizacion ct
-                   INNER JOIN campania cm ON cm.cotizacion_id = ct.id
-                   WHERE ct.id_propuesta IN (${phPr})`,
-                  ...propIdsByInv
-                );
-                if (campRows.length > 0) {
-                  const phCm = campRows.map(() => '?').join(',');
-                  searchClause += ` OR cm.id IN (${phCm})`;
-                  params.push(...campRows.map(c => c.id));
-                }
-              }
-            }
-          }
-          searchClause += ')';
-          orClauses.push(searchClause);
-        }
-
-        if (orClauses.length > 0) {
-          conditions.push(`(${orClauses.join(' OR ')})`);
-        }
-      }
+      const searchCondition = await buildCampanaSearchCondition(search, params);
+      if (searchCondition) conditions.push(searchCondition);
 
       if (yearInicio && yearFin) {
         if (catorcenaInicio && catorcenaFin) {
@@ -3588,6 +3891,18 @@ export class CampanasController {
           conditions.push('YEAR(cm.fecha_inicio) <= ? AND YEAR(cm.fecha_fin) >= ?');
           params.push(yearFin, yearInicio);
         }
+      }
+
+      // Estatus OR autorización de circuitos (misma lista en la UI), con el
+      // mismo recorte por periodo que getAll.
+      if (autorizacionKeys.length > 0) {
+        const ex = sqlStatusOAutorizacion('cm.status', statusLista, sqlExisteCaraConAutorizacion(
+          autorizacionKeys,
+          'ct.id_propuesta',
+          periodoDesdeFiltro(filterFechaInicio && filterFechaFin ? { inicio: filterFechaInicio, fin: filterFechaFin } : null, yearInicio, yearFin),
+        ));
+        conditions.push(ex.sql);
+        params.push(...(ex.params as (string | number)[]));
       }
 
       // Visibility filter
@@ -3740,7 +4055,7 @@ export class CampanasController {
           INNER JOIN solicitudCaras sc ON sc.idquote = CAST(ct.id_propuesta AS CHAR) COLLATE utf8mb4_unicode_ci
           INNER JOIN reservas rsv ON rsv.solicitudCaras_id = sc.id AND rsv.deleted_at IS NULL AND rsv.inventario_id = 0
         WHERE cm.id IN (${cmIdPh})
-          AND (UPPER(sc.articulo) LIKE 'IM%' OR UPPER(sc.articulo) LIKE 'ESP%' OR UPPER(sc.articulo) LIKE 'ES-%')
+          AND (UPPER(sc.articulo) LIKE 'IM%' OR UPPER(sc.articulo) LIKE 'ESP%' OR UPPER(sc.articulo) LIKE 'ES-%' OR UPPER(sc.articulo) REGEXP '^CF-?[0-9]')
           AND rsv.APS IS NOT NULL AND rsv.APS > 0
         GROUP BY cm.id, cm.nombre, cm.status, cm.fecha_inicio, cm.fecha_fin,
                  anunciante, cl.CUIC, pr.inversion, ct.id_propuesta,
@@ -5212,7 +5527,7 @@ export class CampanasController {
       // Subir cada archivo (a Cloudinary si está configurado, sino base64 en BD)
       const savedFiles: string[] = [];
       for (const archivo of archivos) {
-        const { archivo: base64Data, spot, nombre, tipo, nombre_arte, estatus_operaciones, nombre_generico } = archivo;
+        const { archivo: base64Data, spot, nombre, tipo, nombre_arte, estatus_operaciones, nombre_generico, cantidad_inicial } = archivo;
 
         // Extraer extensión del nombre o del tipo MIME
         let extension = nombre.split('.').pop() || 'jpg';
@@ -5256,6 +5571,37 @@ export class CampanasController {
             estatus_operaciones = COALESCE(VALUES(estatus_operaciones), estatus_operaciones),
             nombre_generico = COALESCE(VALUES(nombre_generico), nombre_generico)
         `, campanaId, uniqueFilename, nombreArteVal, '', estatusOpVal, nombreGenericoVal, userId || null);
+
+        // Alta inicial del almacen (mismo patron que assignArteTradicional).
+        // #1219184885843086
+        const cantInicial = Number(cantidad_inicial);
+        if (Number.isFinite(cantInicial) && cantInicial > 0) {
+          try {
+            const biblio = await prisma.biblioteca_artes.findUnique({
+              where: { campania_id_archivo: { campania_id: campanaId, archivo: uniqueFilename } },
+              select: { id: true },
+            });
+            if (biblio) {
+              const yaAlta = await prisma.almacen_artes_movimientos.findFirst({
+                where: { biblioteca_artes_id: biblio.id, tipo: 'alta_inicial' },
+                select: { id: true },
+              });
+              if (!yaAlta) {
+                await registrarMovimiento(prisma, {
+                  biblioteca_artes_id: biblio.id,
+                  campania_id: campanaId,
+                  tipo: 'alta_inicial',
+                  cantidad: cantInicial,
+                  usuario_id: userId ?? null,
+                  usuario_nombre: userName,
+                  nota: 'Alta inicial al cargar el arte digital',
+                });
+              }
+            }
+          } catch (errAlm) {
+            console.error('Almacen Artes alta_inicial digital fallo (no bloquea):', errAlm);
+          }
+        }
       }
 
       // Actualizar el campo archivo en reservas con el primer archivo (para mostrar preview)
@@ -5377,7 +5723,7 @@ export class CampanasController {
       // Subir cada archivo (a Cloudinary si está configurado, sino base64 en BD)
       const savedFiles: string[] = [];
       for (const archivo of archivos) {
-        const { archivo: base64Data, spot, nombre, tipo, nombre_arte, estatus_operaciones, nombre_generico } = archivo;
+        const { archivo: base64Data, spot, nombre, tipo, nombre_arte, estatus_operaciones, nombre_generico, cantidad_inicial } = archivo;
 
         // Extraer extensión del nombre o del tipo MIME
         let extension = nombre.split('.').pop() || 'jpg';
@@ -5421,6 +5767,36 @@ export class CampanasController {
             estatus_operaciones = COALESCE(VALUES(estatus_operaciones), estatus_operaciones),
             nombre_generico = COALESCE(VALUES(nombre_generico), nombre_generico)
         `, campanaId, uniqueFilename, nombreArteVal, '', estatusOpVal, nombreGenericoVal, req.user?.userId || null);
+
+        // Alta inicial del almacen (addArteDigital). #1219184885843086
+        const cantInicial = Number(cantidad_inicial);
+        if (Number.isFinite(cantInicial) && cantInicial > 0) {
+          try {
+            const biblio = await prisma.biblioteca_artes.findUnique({
+              where: { campania_id_archivo: { campania_id: campanaId, archivo: uniqueFilename } },
+              select: { id: true },
+            });
+            if (biblio) {
+              const yaAlta = await prisma.almacen_artes_movimientos.findFirst({
+                where: { biblioteca_artes_id: biblio.id, tipo: 'alta_inicial' },
+                select: { id: true },
+              });
+              if (!yaAlta) {
+                await registrarMovimiento(prisma, {
+                  biblioteca_artes_id: biblio.id,
+                  campania_id: campanaId,
+                  tipo: 'alta_inicial',
+                  cantidad: cantInicial,
+                  usuario_id: req.user?.userId ?? null,
+                  usuario_nombre: userName,
+                  nota: 'Alta inicial al agregar arte digital',
+                });
+              }
+            }
+          } catch (errAlm) {
+            console.error('Almacen Artes alta_inicial addArteDigital fallo (no bloquea):', errAlm);
+          }
+        }
       }
 
       // Registrar en historial
@@ -6801,6 +7177,39 @@ export class CampanasController {
               console.warn('createTarea - no se pudo heredar guia_pdf para recepcion_faltantes:', inheritErr);
             }
           }
+          // Enriquecer faltantesPorArte con nombre_arte desde biblioteca_artes.
+          // Feedback Jos 2026-10-06: el drawer ASC mostraba el nombre del archivo
+          // (ej. 1790963-xyz-Captura.png) en vez del nombre legible del arte.
+          // Al guardar aqui el nombre_arte, el drawer y las tareas ASC derivadas
+          // tienen el display correcto sin necesidad de un extra fetch desde el front.
+          if (
+            tipo === 'Recepción' &&
+            evidenciaObj?.tipo === 'recepcion_faltantes' &&
+            Array.isArray(evidenciaObj.faltantesPorArte) &&
+            evidenciaObj.faltantesPorArte.length > 0
+          ) {
+            try {
+              const urls: string[] = evidenciaObj.faltantesPorArte
+                .map((f: any) => f?.arte)
+                .filter((a: unknown): a is string => typeof a === 'string' && !!a);
+              if (urls.length > 0) {
+                const biblio = await prisma.biblioteca_artes.findMany({
+                  where: { campania_id: campanaId, archivo: { in: urls } },
+                  select: { archivo: true, nombre_arte: true, nombre_generico: true },
+                });
+                const nombrePorUrl = new Map<string, string | null>(
+                  biblio.map(b => [b.archivo, b.nombre_arte || b.nombre_generico || null])
+                );
+                evidenciaObj.faltantesPorArte = evidenciaObj.faltantesPorArte.map((f: any) => ({
+                  ...f,
+                  nombre_arte: f?.nombre_arte || nombrePorUrl.get(f?.arte) || null,
+                }));
+              }
+            } catch (nombErr) {
+              console.warn('createTarea - no se pudo enriquecer faltantesPorArte con nombre_arte:', nombErr);
+            }
+          }
+
           if (evidenciaObj.archivos && Array.isArray(evidenciaObj.archivos)) {
             // Eliminar archivoData de cada archivo para reducir el tamaño
             evidenciaObj.archivos = evidenciaObj.archivos.map((a: any) => ({
@@ -6811,7 +7220,7 @@ export class CampanasController {
             }));
             evidenciaData = JSON.stringify(evidenciaObj);
           } else {
-            evidenciaData = evidencia;
+            evidenciaData = JSON.stringify(evidenciaObj);
           }
         } catch (parseError) {
           // Si no es JSON válido, usar como está
@@ -6902,7 +7311,12 @@ export class CampanasController {
             campania_nombre: campanaNombre,
           });
 
-          const descripcionAsc = `Tarea informativa: la recepción "${tarea.titulo}" se atendió de forma parcial.\n\nTotal faltantes: ${totalFaltantes}\n\nDetalle por arte:\n${detallePorArte.map((f: any) => `- ${(f.arte || 'Sin arte').split('/').pop()}: ${f.cantidad} faltante(s)`).join('\n')}\n\nRevisa el detalle y marca como atendida cuando hayas dado seguimiento.`;
+          const descripcionAsc = `Tarea informativa: la recepción "${tarea.titulo}" se atendió de forma parcial.\n\nTotal faltantes: ${totalFaltantes}\n\nDetalle por arte:\n${detallePorArte.map((f: any) => {
+            // Preferimos nombre_arte legible; fallback al nombre del archivo.
+            // Feedback Jos 2026-10-06.
+            const nombre = f?.nombre_arte || (f?.arte ? (String(f.arte).split('/').pop() || 'Sin arte') : 'Sin arte');
+            return `- ${nombre}: ${f?.cantidad ?? 0} faltante(s)`;
+          }).join('\n')}\n\nRevisa el detalle y marca como atendida cuando hayas dado seguimiento.`;
 
           for (const asc of ascs) {
             try {
@@ -7427,6 +7841,201 @@ export class CampanasController {
         where: { id: parseInt(tareaId) },
         data: updateData,
       });
+
+      // Hook Prueba de Color: si la tarea es 'Seguimiento Prueba de color' y
+      // acaba de pasar a Finalizada, la prueba asociada pasa a aprobada.
+      // Feedback Jos 2026-09-25.
+      if (
+        estatus === 'Finalizada' &&
+        tarea.tipo === 'Seguimiento Prueba de color' &&
+        userId
+      ) {
+        try {
+          const pruebaAprobadaId = await onFinalizarTareaSeguimiento(
+            { id: tarea.id, tipo: tarea.tipo, contenido: tarea.contenido },
+            userId,
+            userName,
+          );
+          if (pruebaAprobadaId) {
+            console.log(`[updateTarea] Prueba de color #${pruebaAprobadaId} marcada aprobada por finalizar tarea seguimiento #${tarea.id}`);
+          }
+        } catch (e) {
+          console.error('[updateTarea] onFinalizarTareaSeguimiento falló:', e);
+        }
+      }
+
+      // Hook Actividad Comercial: al cambiar el estatus (Finalizada/Cancelada
+      // u otra transición) dejar registro en historial + espejo en el ID
+      // vinculado (campaña/propuesta). Feedback Jos 2026-09-25.
+      if (
+        tarea.tipo === 'Actividad Comercial' &&
+        userId &&
+        (estatus !== undefined || fecha_fin !== undefined || asignado !== undefined || archivo !== undefined || evidencia !== undefined)
+      ) {
+        try {
+          const contenidoJson = tarea.contenido ? (() => {
+            try { return JSON.parse(tarea.contenido); } catch { return null; }
+          })() : null;
+          const detalle = contenidoJson
+            ? [contenidoJson.subtipo, contenidoJson.ref_id ? `#${contenidoJson.ref_id}` : null].filter(Boolean).join(' ')
+            : '';
+
+          // Cambios relevantes en el UPDATE genérico.
+          const cambios: Array<{ campo: string; label: string; antes: unknown; despues: unknown }> = [];
+          if (estatus !== undefined && tareaPrevia && (tareaPrevia as { estatus?: string }).estatus !== estatus) {
+            cambios.push({ campo: 'estatus', label: 'Estatus', antes: (tareaPrevia as { estatus?: string }).estatus, despues: estatus });
+          }
+
+          const esFinalizacion = estatus === 'Finalizada' || estatus === 'Cerrado';
+          const accionBase = esFinalizacion
+            ? 'Finalizó actividad comercial'
+            : 'Actualizó actividad comercial';
+
+          await logHistorial({
+            tipo: 'Tarea',
+            refId: tarea.id,
+            accion: detalle ? `${accionBase} (${detalle})` : accionBase,
+            usuario: userName,
+            usuarioId: userId,
+            origen: 'notificaciones_actividad_comercial',
+            cambios: cambios.length ? cambios : undefined,
+            extras: contenidoJson ? {
+              cliente: contenidoJson.cliente,
+              marca: contenidoJson.marca,
+              subtipo: contenidoJson.subtipo,
+              ref_id: contenidoJson.ref_id,
+            } : undefined,
+          });
+
+          // Espejo en el historial del ID vinculado.
+          if (tarea.campania_id) {
+            await logHistorial({
+              tipo: 'Campaña', refId: tarea.campania_id,
+              accion: detalle ? `Actividad comercial #${tarea.id} ${esFinalizacion ? 'finalizada' : 'actualizada'} (${detalle})` : `Actividad comercial #${tarea.id} ${esFinalizacion ? 'finalizada' : 'actualizada'}`,
+              usuario: userName, usuarioId: userId,
+              origen: 'notificaciones_actividad_comercial',
+              extras: { tareaId: tarea.id, estatus: estatus ?? undefined },
+            });
+          } else if (tarea.id_propuesta) {
+            const propuestaIdNum = Number(tarea.id_propuesta);
+            if (Number.isFinite(propuestaIdNum) && propuestaIdNum > 0) {
+              await logHistorial({
+                tipo: 'Propuesta', refId: propuestaIdNum,
+                accion: detalle ? `Actividad comercial #${tarea.id} ${esFinalizacion ? 'finalizada' : 'actualizada'} (${detalle})` : `Actividad comercial #${tarea.id} ${esFinalizacion ? 'finalizada' : 'actualizada'}`,
+                usuario: userName, usuarioId: userId,
+                origen: 'notificaciones_actividad_comercial',
+                extras: { tareaId: tarea.id, estatus: estatus ?? undefined },
+              });
+            }
+          }
+        } catch (e) {
+          console.error('[updateTarea] hook Actividad Comercial falló:', e);
+        }
+      }
+
+      // [Fix #264] Hook Recepción: dejar registro en historial cuando cambia
+      // el estatus de una tarea de Recepción o Recepción Parcial (atender,
+      // completar). Jos pidió integrar las recepciones al Historial de
+      // Acciones para que operaciones vea cuando se gestionan.
+      const esRecepcion = tarea.tipo === 'Recepción';
+      let esRecepcionParcial = false;
+      try {
+        if (tarea.evidencia) {
+          const ev = JSON.parse(tarea.evidencia);
+          esRecepcionParcial = ev?.tipo === 'recepcion_parcial' || ev?.tipo === 'recepcion_faltantes';
+        }
+      } catch {}
+      if ((esRecepcion || esRecepcionParcial) && userId && estatus !== undefined) {
+        try {
+          const nombreTipo = esRecepcionParcial ? 'Recepción Parcial' : 'Recepción';
+          const esAtencion = estatus === 'Atendido' || estatus === 'Completado' || estatus === 'Finalizada';
+          const accionBase = esAtencion ? `Atendió ${nombreTipo.toLowerCase()}` : `Actualizó ${nombreTipo.toLowerCase()}`;
+          const detalleCampana = tarea.campania_id ? ` de campaña #${tarea.campania_id}` : '';
+          const accionFinal = `${accionBase} #${tarea.id}${detalleCampana}`;
+
+          await logHistorial({
+            tipo: 'Tarea',
+            refId: tarea.id,
+            accion: accionFinal,
+            usuario: userName,
+            usuarioId: userId,
+            origen: 'gestor_artes_recepcion',
+            extras: {
+              tareaId: tarea.id,
+              tareaTipo: nombreTipo,
+              estatus: estatus,
+              campaniaId: tarea.campania_id ?? undefined,
+              titulo: tarea.titulo ?? undefined,
+            },
+          });
+
+          // Espejo en el historial de la campaña para que aparezca al filtrar
+          // por esa campaña en el Historial de Acciones.
+          if (tarea.campania_id) {
+            await logHistorial({
+              tipo: 'Campaña',
+              refId: tarea.campania_id,
+              accion: `${nombreTipo} #${tarea.id} ${esAtencion ? 'atendida' : 'actualizada'}`,
+              usuario: userName,
+              usuarioId: userId,
+              origen: 'gestor_artes_recepcion',
+              extras: { tareaId: tarea.id, estatus },
+            });
+          }
+        } catch (e) {
+          console.error('[updateTarea] hook Recepción falló:', e);
+        }
+      }
+
+      // Hook Almacen Artes — al atender una tarea de Recepción, sumar al
+      // stock los artes recibidos (num_impresiones - faltantes). Idempotente
+      // por tarea_id. #1219184885843086
+      if (esRecepcion && tarea.campania_id && (estatus === 'Atendido' || estatus === 'Completado' || estatus === 'Finalizada')) {
+        try {
+          const idsReservas = String(tarea.ids_reservas || '')
+            .split(',').map(s => parseInt(s.trim())).filter(n => Number.isFinite(n) && n > 0);
+          let faltantesPorArte: Array<{ arte: string; cantidad_faltante: number }> = [];
+          if (tarea.evidencia) {
+            try {
+              const ev = JSON.parse(tarea.evidencia);
+              if (Array.isArray(ev?.faltantesPorArte)) faltantesPorArte = ev.faltantesPorArte;
+            } catch {}
+          }
+          await aplicarHookRecepcion(prisma, {
+            tareaId: tarea.id,
+            campaniaId: tarea.campania_id,
+            numImpresiones: Number(tarea.num_impresiones || 0),
+            idsReservas,
+            faltantesPorArte,
+            usuarioId: userId ?? null,
+            usuarioNombre: userName,
+          });
+        } catch (e) {
+          console.error('[updateTarea] hook Almacen Artes Recepcion fallo (no bloquea):', e);
+        }
+      }
+
+      // Hook Almacen Artes — al atender una tarea de Instalación (flujo normal
+      // del usuario, no la auto-creada por markReservasComoInstaladas), restar
+      // 1 del stock por cada reserva marcada como instalada. Idempotente.
+      // #1219184885843086
+      if (tarea.tipo === 'Instalación' && tarea.campania_id && (estatus === 'Atendido' || estatus === 'Completado' || estatus === 'Finalizada')) {
+        try {
+          const idsReservas = String(tarea.ids_reservas || '')
+            .split(',').map(s => parseInt(s.trim())).filter(n => Number.isFinite(n) && n > 0);
+          if (idsReservas.length > 0) {
+            await aplicarHookInstalacion(prisma, {
+              tareaId: tarea.id,
+              campaniaId: tarea.campania_id,
+              idsReservas,
+              usuarioId: userId ?? null,
+              usuarioNombre: userName,
+            });
+          }
+        } catch (e) {
+          console.error('[updateTarea] hook Almacen Artes Instalacion fallo (no bloquea):', e);
+        }
+      }
 
       // Notificar cambios de asignado en tareas de Diseño (Revisión/Corrección):
       // al nuevo asignado le llega una notificación de "te asignaron", al anterior
@@ -8312,8 +8921,11 @@ export class CampanasController {
       await prisma.$queryRawUnsafe('UPDATE campania SET posted_to_sap = 1 WHERE id = ?', campanaId);
 
       await logHistorial({
-        tipo: 'campana',
-        refId: campanaId,
+        // tipo 'Campaña' + ref_id = propuesta para que SÍ salga en el tab
+        // Historial de la campaña (filtra por ref_id=propuestaId). Antes usaba
+        // 'campana'/campanaId y no aparecía (feedback Jos).
+        tipo: 'Campaña',
+        refId: before?.propuesta_id ?? campanaId,
         accion: `POST a SAP en campaña #${campanaId} ${before?.nombre ? `"${before.nombre}"` : ''}`.trim(),
         usuario: req.user?.nombre || 'Usuario',
         usuarioId: req.user?.userId,
@@ -8376,6 +8988,24 @@ export class CampanasController {
           });
           propuestaId = cot?.id_propuesta ?? null;
         }
+        // Qué se posteó (feedback Jos: antes solo salían los números de APS):
+        // artículo · catorcena · caras · $monto de las reservas de esos APS.
+        const rsvAps = await prisma.reservas.findMany({
+          where: { APS: { in: apsNuevos }, deleted_at: null },
+          select: { solicitudCaras_id: true },
+        });
+        const caraIdsAps = [...new Set(rsvAps.map(r => r.solicitudCaras_id).filter(Boolean))];
+        const carasAps = caraIdsAps.length > 0 ? await prisma.solicitudCaras.findMany({
+          where: { id: { in: caraIdsAps as number[] } },
+          select: { articulo: true, formato: true, inicio_periodo: true, costo: true, caras: true },
+        }) : [];
+        const circuitosAps = await Promise.all(carasAps.map(async c => ({
+          articulo: c.articulo,
+          formato: c.formato,
+          catorcena: await catorcenaLabel(c.inicio_periodo),
+          caras: c.caras,
+          monto: c.costo != null ? Number(c.costo) : null,
+        })));
         await prisma.historial.create({
           data: {
             tipo: 'Campaña',
@@ -8388,6 +9018,7 @@ export class CampanasController {
               campaniaId: campanaId,
               apsPosteados: apsNuevos,
               totalApsPosteados: apsNuevos.length,
+              circuitos: circuitosAps,
             }),
           },
         }).catch(err => console.error('Error guardando historial POST APS:', err));
@@ -8789,6 +9420,83 @@ export class CampanasController {
       }
       const scPlaceholders = scIdsForCampaign.map(() => '?').join(',');
 
+      // Paso 0: Candado de autorización de Direcciones. Solo se puede asignar
+      // APS a circuitos con autorizacion_dg Y autorizacion_dcm = 'aprobado'.
+      // Un circuito pendiente, rechazado o en corrección bloquea TODA la
+      // asignación (no se asigna parcialmente) y se explica el motivo.
+      const scIdsObjetivo = new Set<number>();
+      if (hasIM) {
+        for (const scId of solicitudCarasIds) {
+          const n = parseInt(String(scId));
+          if (!isNaN(n)) scIdsObjetivo.add(n);
+        }
+      }
+      if (hasInventario) {
+        if (hasRsvIds) {
+          // Mismo alcance que el UPDATE de abajo: las reservas seleccionadas Y
+          // las de su mismo grupo_completo, acotadas a la campaña.
+          const rsvPlaceholders = rsvIds.map(() => '?').join(',');
+          const scRows = await prisma.$queryRawUnsafe<{ solicitudCaras_id: number | null }[]>(
+            `SELECT DISTINCT r2.solicitudCaras_id
+             FROM reservas r1
+             JOIN reservas r2
+               ON (r2.id = r1.id OR (r1.grupo_completo_id IS NOT NULL AND r2.grupo_completo_id = r1.grupo_completo_id))
+             WHERE r1.id IN (${rsvPlaceholders})
+               AND r2.solicitudCaras_id IN (${scPlaceholders})
+               AND r2.deleted_at IS NULL
+               AND (r2.APS IS NULL OR r2.APS = 0)`,
+            ...rsvIds, ...scIdsForCampaign
+          );
+          scRows.forEach(r => { if (r.solicitudCaras_id) scIdsObjetivo.add(Number(r.solicitudCaras_id)); });
+        } else {
+          const invPlaceholders = inventarioIds.map(() => '?').join(',');
+          const scRows = await prisma.$queryRawUnsafe<{ solicitudCaras_id: number | null }[]>(
+            `SELECT DISTINCT r.solicitudCaras_id
+             FROM reservas r
+             JOIN espacio_inventario ei ON r.inventario_id = ei.id
+             WHERE ei.inventario_id IN (${invPlaceholders})
+               AND r.solicitudCaras_id IN (${scPlaceholders})
+               AND r.deleted_at IS NULL`,
+            ...inventarioIds, ...scIdsForCampaign
+          );
+          scRows.forEach(r => { if (r.solicitudCaras_id) scIdsObjetivo.add(Number(r.solicitudCaras_id)); });
+        }
+      }
+      if (scIdsObjetivo.size > 0) {
+        const carasObjetivo = await prisma.solicitudCaras.findMany({
+          where: { id: { in: Array.from(scIdsObjetivo) } },
+          select: { id: true, articulo: true, ciudad: true, formato: true, autorizacion_dg: true, autorizacion_dcm: true },
+        });
+        const bloqueadas = carasObjetivo
+          .map(c => ({ cara: c, motivo: describirBloqueoAutorizacionCara(c.autorizacion_dg, c.autorizacion_dcm) }))
+          .filter((x): x is { cara: typeof carasObjetivo[number]; motivo: string } => x.motivo !== null);
+        if (bloqueadas.length > 0) {
+          const detalle = bloqueadas
+            .map(({ cara, motivo }) => `• ${[cara.articulo, cara.formato, cara.ciudad].filter(Boolean).join(' · ') || `Circuito #${cara.id}`}: ${motivo}`)
+            .join('\n');
+          res.status(400).json({
+            success: false,
+            error:
+              `No se puede asignar ${prefactura ? 'APS Pre Factura' : 'APS'}: ${bloqueadas.length} circuito(s) seleccionado(s) ` +
+              `no tienen la autorización de Dirección aprobada.\n${detalle}\n\n` +
+              `Solo se puede asignar APS a circuitos con autorización DG y DCM aprobadas. ` +
+              `Deselecciona estos circuitos o espera a que Dirección los apruebe.`,
+            autorizacion: {
+              bloqueadas: bloqueadas.map(({ cara, motivo }) => ({
+                solicitud_caras_id: cara.id,
+                articulo: cara.articulo,
+                ciudad: cara.ciudad,
+                formato: cara.formato,
+                autorizacion_dg: cara.autorizacion_dg,
+                autorizacion_dcm: cara.autorizacion_dcm,
+                motivo,
+              })),
+            },
+          });
+          return;
+        }
+      }
+
       // Paso 1: Obtener el siguiente número APS
       const maxAPSResult = await prisma.$queryRaw<{ maxAPS: bigint | null }[]>`
         SELECT IFNULL(MAX(CAST(APS AS UNSIGNED)), 0) as maxAPS FROM reservas
@@ -9180,7 +9888,11 @@ export class CampanasController {
           MAX(estatus_operaciones) as estatus_operaciones,
           MAX(nombre_generico) as nombre_generico,
           MAX(estatus) as estatus,
-          MAX(tiene_instalado) as tiene_instalado
+          MAX(tiene_instalado) as tiene_instalado,
+          MAX(origen_prueba_color) as origen_prueba_color,
+          MAX(prueba_color_version) as prueba_color_version,
+          MAX(prueba_color_enlace_externo) as prueba_color_enlace_externo,
+          MAX(prueba_color_tipo) as prueba_color_tipo
         FROM (
           SELECT
             r.archivo COLLATE utf8mb4_unicode_ci as url,
@@ -9195,7 +9907,11 @@ export class CampanasController {
               WHEN r.instalado = 1 THEN 1
               WHEN tr.tipo = 'Instalación' AND tr.estatus IN ('Atendido','Completado') THEN 1
               ELSE 0
-            END) as tiene_instalado
+            END) as tiene_instalado,
+            0 as origen_prueba_color,
+            CAST(NULL AS SIGNED) as prueba_color_version,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as prueba_color_enlace_externo,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as prueba_color_tipo
           FROM reservas r
           JOIN solicitudCaras sc ON r.solicitudCaras_id = sc.id
           JOIN cotizacion ct ON sc.idquote = CAST(ct.id_propuesta AS CHAR) COLLATE utf8mb4_unicode_ci
@@ -9222,7 +9938,11 @@ export class CampanasController {
               WHEN r2.instalado = 1 THEN 1
               WHEN tr2.tipo = 'Instalación' AND tr2.estatus IN ('Atendido','Completado') THEN 1
               ELSE 0
-            END) as tiene_instalado
+            END) as tiene_instalado,
+            0 as origen_prueba_color,
+            CAST(NULL AS SIGNED) as prueba_color_version,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as prueba_color_enlace_externo,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as prueba_color_tipo
           FROM artes_tradicionales at2
           JOIN reservas r2 ON r2.id = at2.id_reserva
           JOIN solicitudCaras sc2 ON sc2.id = r2.solicitudCaras_id
@@ -9247,7 +9967,11 @@ export class CampanasController {
               WHEN r3.instalado = 1 THEN 1
               WHEN tr3.tipo = 'Instalación' AND tr3.estatus IN ('Atendido','Completado') THEN 1
               ELSE 0
-            END) as tiene_instalado
+            END) as tiene_instalado,
+            0 as origen_prueba_color,
+            CAST(NULL AS SIGNED) as prueba_color_version,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as prueba_color_enlace_externo,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as prueba_color_tipo
           FROM imagenes_digitales imd
           JOIN reservas r3 ON r3.id = imd.id_reserva
           JOIN solicitudCaras sc3 ON sc3.id = r3.solicitudCaras_id
@@ -9274,16 +9998,74 @@ export class CampanasController {
             MAX(ba.estatus_operaciones) COLLATE utf8mb4_unicode_ci as estatus_operaciones,
             MAX(ba.nombre_generico) COLLATE utf8mb4_unicode_ci as nombre_generico,
             CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as estatus,
-            0 as tiene_instalado
+            0 as tiene_instalado,
+            0 as origen_prueba_color,
+            CAST(NULL AS SIGNED) as prueba_color_version,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as prueba_color_enlace_externo,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as prueba_color_tipo
           FROM biblioteca_artes ba
           WHERE ba.campania_id = ?
           GROUP BY ba.archivo
+          UNION ALL
+          -- Jos 2026-10-12: pruebas de color APROBADAS de la campaña como
+          -- fuente adicional de artes en la biblioteca. Flag origen_prueba_color
+          -- es un marcador ADICIONAL (no reemplaza estatus del flujo).
+          -- Incluimos tanto el archivo subido como el enlace_externo si existe.
+          SELECT
+            COALESCE(NULLIF(pc.archivo, ''), pc.enlace_externo) COLLATE utf8mb4_unicode_ci as url,
+            CONCAT('Prueba color v', pc.version, COALESCE(CONCAT(' - ', pc.nombre_arte), '')) COLLATE utf8mb4_unicode_ci as nombre,
+            0 as uso_count,
+            MAX(pc.nombre_arte) COLLATE utf8mb4_unicode_ci as nombre_arte,
+            MAX(pc.notas) COLLATE utf8mb4_unicode_ci as nota,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as estatus_operaciones,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as nombre_generico,
+            -- Jos 2026-10-12: NO forzar estatus del flujo normal. Las esquinas
+            -- derecha/izquierda son para estatus_operaciones y arte_aprobado
+            -- reales. El origen prueba de color se pinta aparte en un badge
+            -- combinado 'PC vN · aprobada' en una esquina dedicada.
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as estatus,
+            0 as tiene_instalado,
+            1 as origen_prueba_color,
+            MAX(pc.version) as prueba_color_version,
+            MAX(pc.enlace_externo) COLLATE utf8mb4_unicode_ci as prueba_color_enlace_externo,
+            -- Jos 2026-10-23: tipo del flujo origen (prueba_color | revision_anticipada).
+            -- COALESCE para registros viejos pre-migracion que podrian traer NULL.
+            MAX(COALESCE(pc.tipo, 'prueba_color')) COLLATE utf8mb4_unicode_ci as prueba_color_tipo
+          FROM pruebas_color pc
+          WHERE pc.campania_id = ?
+            -- Jos 2026-11-13: en Revision Anticipada el arte debe aparecer en
+            -- la biblioteca desde que se aprueba la Revision (estatus
+            -- 'arte_aprobado'), sin esperar a que se finalice el Seguimiento
+            -- (estatus 'aprobada'). En Prueba de Color seguimos requiriendo
+            -- 'aprobada' porque el flujo PC llega a biblioteca al cerrar
+            -- Recepcion, no al aprobar la Revision.
+            AND (
+              pc.estatus = 'aprobada'
+              OR (pc.tipo = 'revision_anticipada' AND pc.estatus = 'arte_aprobado')
+            )
+            AND pc.deleted_at IS NULL
+            AND (NULLIF(pc.archivo, '') IS NOT NULL OR pc.enlace_externo IS NOT NULL)
+          GROUP BY COALESCE(NULLIF(pc.archivo, ''), pc.enlace_externo), pc.version, pc.nombre_arte, pc.tipo
         ) combined
         GROUP BY url
         ORDER BY uso_count DESC
       `;
 
-      const artes = await prisma.$queryRawUnsafe<{ url: string; nombre: string; uso_count: bigint; nombre_arte: string | null; nota: string | null; estatus_operaciones: string | null; nombre_generico: string | null; estatus: string | null; tiene_instalado: number | bigint | null }[]>(query, parseInt(id), parseInt(id), parseInt(id), parseInt(id));
+      const artes = await prisma.$queryRawUnsafe<{
+        url: string;
+        nombre: string;
+        uso_count: bigint;
+        nombre_arte: string | null;
+        nota: string | null;
+        estatus_operaciones: string | null;
+        nombre_generico: string | null;
+        estatus: string | null;
+        tiene_instalado: number | bigint | null;
+        origen_prueba_color: number | bigint | null;
+        prueba_color_version: number | bigint | null;
+        prueba_color_enlace_externo: string | null;
+        prueba_color_tipo: string | null;
+      }[]>(query, parseInt(id), parseInt(id), parseInt(id), parseInt(id), parseInt(id));
 
       const result = artes.map((arte, index) => ({
         id: `arte-${index + 1}`,
@@ -9296,6 +10078,13 @@ export class CampanasController {
         nombre_generico: arte.nombre_generico || null,
         estatus: arte.estatus || null,
         tiene_instalado: Number(arte.tiene_instalado || 0) === 1,
+        // Jos 2026-10-12: etiqueta adicional 'Prueba de color aprobada'.
+        origen_prueba_color: Number(arte.origen_prueba_color || 0) === 1,
+        prueba_color_version: arte.prueba_color_version != null ? Number(arte.prueba_color_version) : null,
+        prueba_color_enlace_externo: arte.prueba_color_enlace_externo || null,
+        // Jos 2026-10-23: 'prueba_color' | 'revision_anticipada'. El front pinta
+        // el badge "PC vN" o "RA vN" segun este valor.
+        prueba_color_tipo: arte.prueba_color_tipo || null,
       }));
 
       res.json({
@@ -9309,6 +10098,68 @@ export class CampanasController {
         success: false,
         error: message,
       });
+    }
+  }
+
+  // Akary 2026-11-13: persiste un arte en biblioteca_artes DESDE que se sube
+  // (antes solo entraba al completar el wizard assignArteTradicional/Digital).
+  // Reporte Jos: si cargaba un arte y recargaba antes de asignar, se perdia
+  // porque addedArtes del front vive solo en state React. Idempotente via
+  // INSERT ... ON DUPLICATE KEY UPDATE (unique por campania_id+archivo).
+  async addToBibliotecaArtes(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      const campaniaId = parseInt(id);
+      if (!Number.isFinite(campaniaId) || campaniaId <= 0) {
+        res.status(400).json({ success: false, error: 'id de campaña inválido' });
+        return;
+      }
+      const {
+        archivo,
+        tipo,
+        nombre_arte,
+        nota,
+        estatus_operaciones,
+        nombre_generico,
+      } = req.body as {
+        archivo?: string;
+        tipo?: string;
+        nombre_arte?: string | null;
+        nota?: string | null;
+        estatus_operaciones?: string | null;
+        nombre_generico?: string | null;
+      };
+      const archivoTrim = (archivo || '').trim();
+      if (!archivoTrim) {
+        res.status(400).json({ success: false, error: 'archivo (url) es requerido' });
+        return;
+      }
+      const tipoVal = tipo === 'digital' ? 'digital' : 'tradicional';
+      const userId = (req.user as any)?.id ?? null;
+      await prisma.$executeRawUnsafe(
+        `
+        INSERT INTO biblioteca_artes (campania_id, archivo, tipo, nombre_arte, nota, estatus_operaciones, nombre_generico, created_by_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          nombre_arte = COALESCE(VALUES(nombre_arte), nombre_arte),
+          nota = COALESCE(VALUES(nota), nota),
+          estatus_operaciones = COALESCE(VALUES(estatus_operaciones), estatus_operaciones),
+          nombre_generico = COALESCE(VALUES(nombre_generico), nombre_generico)
+        `,
+        campaniaId,
+        archivoTrim,
+        tipoVal,
+        nombre_arte || null,
+        nota || null,
+        estatus_operaciones || null,
+        nombre_generico || null,
+        userId,
+      );
+      res.json({ success: true, data: { archivo: archivoTrim, tipo: tipoVal } });
+    } catch (error) {
+      console.error('Error en addToBibliotecaArtes:', error);
+      const message = error instanceof Error ? error.message : 'Error al persistir arte en biblioteca';
+      res.status(500).json({ success: false, error: message });
     }
   }
 
@@ -9531,6 +10382,8 @@ export class CampanasController {
         sc_tipo: string | null;
         inicio_periodo: Date | string | null;
         fin_periodo: Date | string | null;
+        hora_inicio: string | null;
+        hora_fin: string | null;
         campania_id: number;
         campania_nombre: string | null;
         cliente_id: number | null;
@@ -9557,6 +10410,8 @@ export class CampanasController {
           sc.tipo AS sc_tipo,
           sc.inicio_periodo,
           sc.fin_periodo,
+          sc.hora_inicio,
+          sc.hora_fin,
           cm.id AS campania_id,
           cm.nombre AS campania_nombre,
           cm.cliente_id,
@@ -9612,6 +10467,7 @@ export class CampanasController {
         CUIC: number | null;
         T1_U_Cliente: string | null;
         T2_U_Marca: string | null;
+        T0_U_Asesor: string | null; // asesor del catálogo SAP (el que trae el CUIC)
         sap_database: string | null;
       };
       type CatRow = { numero_catorcena: number; ano: number; fecha_inicio: Date; fecha_fin: Date };
@@ -9648,7 +10504,7 @@ export class CampanasController {
           ...scIds
         ),
         prisma.$queryRawUnsafe<CliRow[]>(
-          `SELECT id, CUIC, T1_U_Cliente, T2_U_Marca, sap_database FROM cliente`
+          `SELECT id, CUIC, T1_U_Cliente, T2_U_Marca, T0_U_Asesor, sap_database FROM cliente`
         ),
         prisma.$queryRawUnsafe<CatRow[]>(
           `SELECT numero_catorcena, año as ano, fecha_inicio, fecha_fin FROM catorcenas`
@@ -9804,9 +10660,9 @@ export class CampanasController {
 
         const articuloUp = String(sc.articulo || '').toUpperCase();
 
-        // Para IM (Impresiones) y ES/ESP (Ejec. Especiales): no aplican reservas de
-        // inventario físico, siempre se consideran completos (delta=0 → ✓ en UI).
-        const delta_caras = (articuloUp.startsWith('IM') || articuloUp.startsWith('ESP') || articuloUp.startsWith('ES-'))
+        // Para IM (Impresiones), ES/ESP (Ejec. Especiales) y CF-#### (servicio):
+        // no aplican reservas de inventario físico, siempre completos (delta=0 → ✓).
+        const delta_caras = (articuloUp.startsWith('IM') || articuloUp.startsWith('ESP') || articuloUp.startsWith('ES-') || esArticuloServicioCF(articuloUp))
           ? 0
           : rsvCount - (scCaras + scBonif);
 
@@ -9846,12 +10702,17 @@ export class CampanasController {
         const base = {
           plaza,
           tipo: sc.formato,
-          asesor: sc.sol_nombre_usuario,
+          // Asesor = nombre del CATÁLOGO SAP que trae el CUIC (cliente.T0_U_Asesor),
+          // no el nombre del usuario QEB creador. Fallback al de QEB si SAP viene vacío.
+          asesor: (cliente?.T0_U_Asesor && cliente.T0_U_Asesor.trim()) || sc.sol_nombre_usuario,
           aps_especifico,
           aps_global: sc.id_propuesta != null ? Number(sc.id_propuesta) : null,
           tipo_periodo: sc.tipo_periodo || 'catorcena',
           fecha_inicio_periodo: dateOnly(sc.inicio_periodo),
           fecha_fin_periodo: dateOnly(sc.fin_periodo),
+          // Horario diario del circuito digital (feature Horario inicio/fin). null si no aplica.
+          hora_inicio: sc.sc_tipo === 'Digital' ? (sc.hora_inicio ?? null) : null,
+          hora_fin: sc.sc_tipo === 'Digital' ? (sc.hora_fin ?? null) : null,
           catorcena_numero: cat?.numero ?? null,
           catorcena_year: cat?.year ?? null,
           cliente: cliente?.T1_U_Cliente ?? null,
@@ -10203,7 +11064,7 @@ export class CampanasController {
 
         const articuloUp = String(r.articulo || '').toUpperCase();
         const operacion = articuloUp.startsWith('RT') ? 'RENTA'
-          : (articuloUp.startsWith('BF') || articuloUp.startsWith('CF')) ? 'BONIFICACION'
+          : esArticuloBfCf(articuloUp) ? 'BONIFICACION'
           : articuloUp.startsWith('CT') ? 'CORTESIA'
           : articuloUp.startsWith('IN') ? 'INTERCAMBIO'
           : 'RENTA';
@@ -10317,17 +11178,17 @@ export class CampanasController {
         // Traemos las filas crudas y agregamos en JS (evita el límite de
         // group_concat_max_len al concatenar URLs largas de Spaces).
         const artesRowsQuery = `
-          SELECT id_reserva, archivo, archivo_data, nombre_arte, comentario, spot
+          SELECT id_reserva, archivo, archivo_data, nombre_arte, comentario, spot, nombre_generico
           FROM imagenes_digitales
           WHERE id_reserva IN (${placeholdersRsv})
           ORDER BY id_reserva, spot
         `;
         const artesRows = (await prisma.$queryRawUnsafe(artesRowsQuery, ...rsvIds)) as any[];
         const fileNameOf = (p: string | null): string => p ? (String(p).split('/').pop() || '') : '';
-        const acc = new Map<number, { names: string[]; dataNames: string[]; manual: string[]; notas: string[]; urls: string[]; seen: Set<string> }>();
+        const acc = new Map<number, { names: string[]; dataNames: string[]; manual: string[]; genericos: Set<string>; notas: string[]; urls: string[]; seen: Set<string> }>();
         for (const r of artesRows) {
           const rid = Number(r.id_reserva);
-          if (!acc.has(rid)) acc.set(rid, { names: [], dataNames: [], manual: [], notas: [], urls: [], seen: new Set() });
+          if (!acc.has(rid)) acc.set(rid, { names: [], dataNames: [], manual: [], genericos: new Set(), notas: [], urls: [], seen: new Set() });
           const a = acc.get(rid)!;
           // Dedup por archivo (= versión de arte). Un mismo archivo repetido —
           // porque el arte se reasignó/recargó varias veces — cuenta como UNA
@@ -10340,6 +11201,11 @@ export class CampanasController {
           a.dataNames.push(fileNameOf(r.archivo_data));
           // nombre_arte manual; si está vacío caemos al nombre de archivo.
           a.manual.push(String(r.nombre_arte || '').trim() || fileNameOf(r.archivo_data || r.archivo));
+          // Modo Genérico: el arte trae nombre_generico (mismo texto en todas las
+          // ubicaciones del arte). Si existe, la columna Arte lo usa en vez del
+          // nombre por-ubicación (Versionado). Set para no repetirlo.
+          const gen = String(r.nombre_generico || '').trim();
+          if (gen) a.genericos.add(gen);
           a.notas.push(String(r.comentario || '').trim());
           const url = (r.archivo_data || r.archivo || '').toString().trim();
           if (url) a.urls.push(url);
@@ -10348,7 +11214,10 @@ export class CampanasController {
           artesCountMap.set(rid, a.names.length);
           if (a.names.length) artesNamesMap.set(rid, a.names.filter(Boolean).join(', '));
           if (a.dataNames.length) artesDataFilenamesMap.set(rid, a.dataNames.filter(Boolean).join(', '));
-          if (a.manual.length) artesNombreManualMap.set(rid, a.manual.filter(Boolean).join(', '));
+          // Genérico prevalece sobre el nombre por-ubicación (Versionado).
+          const genericosArr = Array.from(a.genericos).filter(Boolean);
+          if (genericosArr.length) artesNombreManualMap.set(rid, genericosArr.join(', '));
+          else if (a.manual.length) artesNombreManualMap.set(rid, a.manual.filter(Boolean).join(', '));
           if (a.notas.some(Boolean)) artesNotasMap.set(rid, a.notas.filter(Boolean).join(', '));
           if (a.urls.length) artesUrlsDoMap.set(rid, a.urls.join(', '));
         }
@@ -10363,17 +11232,17 @@ export class CampanasController {
       if (rsvIds.length > 0) {
         const placeholdersRsv = rsvIds.map(() => '?').join(',');
         const tradRowsQuery = `
-          SELECT id_reserva, archivo, nombre_arte, nota, spot
+          SELECT id_reserva, archivo, nombre_arte, nota, spot, nombre_generico
           FROM artes_tradicionales
           WHERE id_reserva IN (${placeholdersRsv})
           ORDER BY id_reserva, spot
         `;
         const tradRows = (await prisma.$queryRawUnsafe(tradRowsQuery, ...rsvIds)) as any[];
         const fileNameOf = (p: string | null): string => p ? (String(p).split('/').pop() || '') : '';
-        const acc = new Map<number, { manual: string[]; notas: string[]; urls: string[]; seen: Set<string> }>();
+        const acc = new Map<number, { manual: string[]; genericos: Set<string>; notas: string[]; urls: string[]; seen: Set<string> }>();
         for (const r of tradRows) {
           const rid = Number(r.id_reserva);
-          if (!acc.has(rid)) acc.set(rid, { manual: [], notas: [], urls: [], seen: new Set() });
+          if (!acc.has(rid)) acc.set(rid, { manual: [], genericos: new Set(), notas: [], urls: [], seen: new Set() });
           const a = acc.get(rid)!;
           // Dedup por archivo (= versión de arte): mismo archivo repetido cuenta
           // como una sola versión. Igual que el Versionario. Antes la orden de
@@ -10382,12 +11251,18 @@ export class CampanasController {
           if (dedupKey && a.seen.has(dedupKey)) continue;
           if (dedupKey) a.seen.add(dedupKey);
           a.manual.push(String(r.nombre_arte || '').trim() || fileNameOf(r.archivo));
+          // Modo Genérico: mismo criterio que en digital (ver arriba).
+          const gen = String(r.nombre_generico || '').trim();
+          if (gen) a.genericos.add(gen);
           a.notas.push(String(r.nota || '').trim());
           const url = (r.archivo || '').toString().trim();
           if (url) a.urls.push(url);
         }
         for (const [rid, a] of acc) {
-          if (a.manual.some(Boolean)) tradNombreManualMap.set(rid, a.manual.filter(Boolean).join(', '));
+          // Genérico prevalece sobre el nombre por-ubicación (Versionado).
+          const genericosArr = Array.from(a.genericos).filter(Boolean);
+          if (genericosArr.length) tradNombreManualMap.set(rid, genericosArr.join(', '));
+          else if (a.manual.some(Boolean)) tradNombreManualMap.set(rid, a.manual.filter(Boolean).join(', '));
           if (a.notas.some(Boolean)) tradNotasMap.set(rid, a.notas.filter(Boolean).join(', '));
           if (a.urls.length) tradUrlsMap.set(rid, a.urls.join(', '));
         }
@@ -10832,6 +11707,124 @@ export class CampanasController {
     }
   }
 
+  // Historial de inventario del circuito (campaña): reservas soft-eliminadas
+  // (quitadas / desplazadas / por bloqueo) con `disponible` y `motivo_salida`.
+  // Espeja getReservasHistorial de propuestas (resuelve campaña→cotización→propuesta).
+  async getReservasHistorial(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      const campanaId = parseInt(id);
+
+      const campana = await prisma.campania.findFirst({
+        where: { id: campanaId },
+        select: { cotizacion_id: true },
+      });
+      if (!campana || !campana.cotizacion_id) { res.json({ success: true, data: [] }); return; }
+      const cotizacion = await prisma.cotizacion.findFirst({
+        where: { id: campana.cotizacion_id },
+        select: { id_propuesta: true },
+      });
+      if (!cotizacion || !cotizacion.id_propuesta) { res.json({ success: true, data: [] }); return; }
+      const propuestaId = cotizacion.id_propuesta;
+
+      const query = `
+        SELECT
+          rsv.id as reserva_id,
+          rsv.inventario_id as espacio_id,
+          i.id as inventario_id,
+          i.codigo_unico,
+          i.tipo_de_cara,
+          i.mueble as formato,
+          i.ubicacion,
+          i.isla,
+          i.plaza,
+          i.municipio,
+          i.ancho,
+          i.alto,
+          i.tradicional_digital,
+          i.estatus as estatus_inventario,
+          rsv.estatus,
+          rsv.estatus_original,
+          rsv.deleted_at,
+          rsv.APS as aps,
+          sc.id as solicitud_cara_id,
+          sc.articulo,
+          sc.inicio_periodo,
+          sc.fin_periodo,
+          CASE
+            WHEN i.estatus IN (${ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL}) THEN 0
+            WHEN i.tradicional_digital = 'Digital' THEN 1
+            WHEN EXISTS (
+              SELECT 1 FROM reservas r2
+                INNER JOIN solicitudCaras sc2 ON sc2.id = r2.solicitudCaras_id
+              WHERE r2.inventario_id = rsv.inventario_id
+                AND r2.deleted_at IS NULL
+                AND r2.estatus IN ('Vendido', 'Vendido bonificado', 'Con Arte', 'Sin Arte')
+                AND sc2.inicio_periodo <= sc.fin_periodo
+                AND sc2.fin_periodo >= sc.inicio_periodo
+            ) THEN 0
+            ELSE 1
+          END as disponible
+        FROM reservas rsv
+          INNER JOIN espacio_inventario epIn ON rsv.inventario_id = epIn.id
+          INNER JOIN inventarios i ON epIn.inventario_id = i.id
+          INNER JOIN solicitudCaras sc ON sc.id = rsv.solicitudCaras_id
+        WHERE sc.idquote = ?
+          AND rsv.deleted_at IS NOT NULL
+          -- R5 (Jos): si el espacio ya se REGRESÓ (existe reserva ACTIVA de la
+          -- MISMA cara), sale del historial. Solo quedan los que se quitaron y
+          -- siguen fuera; al regresar uno, desaparece del historial.
+          AND NOT EXISTS (
+            SELECT 1 FROM reservas ract
+            WHERE ract.inventario_id = rsv.inventario_id
+              AND ract.solicitudCaras_id = rsv.solicitudCaras_id
+              AND ract.deleted_at IS NULL
+          )
+        ORDER BY rsv.deleted_at DESC, rsv.id DESC
+      `;
+      const rows = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(query, String(propuestaId));
+
+      const desplazados = new Set<string>();
+      try {
+        const hist = await prisma.historial.findMany({
+          where: { ref_id: propuestaId, accion: 'Reservas desplazadas' },
+          select: { detalles: true },
+        });
+        for (const h of hist) {
+          try {
+            const d = JSON.parse(h.detalles || '{}');
+            const cods: string[] = Array.isArray(d?.codigos) ? d.codigos : [];
+            cods.forEach(c => desplazados.add(String(c).toUpperCase()));
+          } catch { /* detalles no-JSON */ }
+        }
+      } catch { /* sin historial */ }
+
+      const data = rows.map(r => {
+        const est = String(r.estatus_inventario || '');
+        const cod = String(r.codigo_unico || '').toUpperCase();
+        const bloqueado = esInventarioNoUtilizable(est);
+        // 'Bloqueado' legacy conserva su etiqueta (filas pre-rename); lo demás
+        // no-utilizable (No Disponible, Inactivo) sale como 'No Disponible'.
+        const motivo_salida = bloqueado
+          ? (est === 'Inhabilitado' ? 'Inhabilitado' : est === 'Bloqueado' ? 'Bloqueado' : 'No Disponible')
+          : (desplazados.has(cod) ? 'Desplazado' : 'Quitado');
+        const disponible = Number(r.disponible) === 1;
+        return {
+          ...r,
+          disponible,
+          motivo_salida,
+          motivo_no_disponible: disponible ? null : (bloqueado ? (est === 'Inhabilitado' ? 'Inventario inhabilitado' : 'Inventario no disponible') : 'Ocupado en el periodo'),
+        };
+      });
+
+      res.json({ success: true, data });
+    } catch (error) {
+      console.error('Error en getReservasHistorial (campaña):', error);
+      const message = error instanceof Error ? error.message : 'Error al obtener historial';
+      res.status(500).json({ success: false, error: message });
+    }
+  }
+
   async createReservas(req: AuthRequest, res: Response): Promise<void> {
     try {
       const { id } = req.params;
@@ -10848,10 +11841,17 @@ export class CampanasController {
         return;
       }
 
+      // Bloqueo Ajuste Comercial: Tráfico no reserva mientras el asesor la tiene.
+      const bloqueoAC = await bloqueoAjusteComercialCampana(prisma, campanaId, req.user?.rol);
+      if (bloqueoAC) {
+        res.status(403).json({ success: false, error: bloqueoAC });
+        return;
+      }
+
       // Verificar que la campaña existe
       const campana = await prisma.campania.findFirst({
         where: { id: campanaId },
-        select: { cotizacion_id: true }
+        select: { cotizacion_id: true, nombre: true }
       });
 
       if (!campana) {
@@ -10913,7 +11913,7 @@ export class CampanasController {
         where: { id: solicitudCaraId },
         select: { articulo: true },
       }) : null;
-      const isBfCara = !!(scData?.articulo && (scData.articulo.toUpperCase().startsWith('BF') || scData.articulo.toUpperCase().startsWith('CF')));
+      const isBfCara = !!(scData?.articulo && esArticuloBfCf(scData.articulo));
 
       let reservasOmitidas = 0;
       // grupo_completo_id: campañas usa UN solo id para todas las no-bonificación.
@@ -10978,7 +11978,9 @@ export class CampanasController {
       // el front solo recibia un numero y el usuario re-reservaba a ciegas).
       const omitidosDetalleCamp: { inventario_id: number; motivo: string }[] = [];
       const workListCamp: WorkItemCamp[] = [];
-      const reactivarList: { reservaId: number; estatus: string }[] = [];
+      // `espacioId` va aquí porque el desalojo de tentativas necesita saber qué
+      // piezas quedaron firmadas, y reactivar cuenta igual que crear.
+      const reactivarList: { reservaId: number; estatus: string; espacioId: number }[] = [];
       for (const reserva of reservas) {
         let espacioId: number;
         if (reserva.espacio_id) {
@@ -11025,7 +12027,26 @@ export class CampanasController {
           }
           const softId = softDeletedCaraC.get(espacioId);
           if (softId) {
-            reactivarList.push({ reservaId: softId, estatus });
+            // CANDADO DE ESTATUS en la reactivación: este atajo no pasa por
+            // createReservaConLock, así que sin el check el flujo real
+            // "bloquear libera la reserva → tráfico vuelve a agregar la pieza"
+            // re-ocupaba una pieza No Disponible/Inhabilitada (QA dev 14-oct).
+            // Resolución polimórfica del id (espacio_inventario.id o inventarios.id),
+            // mismo patrón COALESCE que toggleBlock.
+            const invEstRows = await prisma.$queryRawUnsafe<{ estatus: string | null }[]>(
+              `SELECT i.estatus
+               FROM inventarios i
+               LEFT JOIN espacio_inventario ei ON ei.id = ?
+               WHERE i.id = COALESCE(ei.inventario_id, ?)
+               LIMIT 1`,
+              espacioId, espacioId
+            );
+            if (esInventarioNoUtilizable(invEstRows[0]?.estatus)) {
+              omitidosDetalleCamp.push({ inventario_id: reserva.inventario_id, motivo: 'Inventario no disponible/inhabilitado' });
+              reservasOmitidas++;
+              continue;
+            }
+            reactivarList.push({ reservaId: softId, estatus, espacioId });
             espaciosReservadosEnPeriodo.add(espacioId);
             continue;
           }
@@ -11035,6 +12056,10 @@ export class CampanasController {
         espaciosReservadosEnPeriodo.add(espacioId);
         workListCamp.push({ espacioId, estatus, grupoCompletoId, invId: reserva.inventario_id });
       }
+
+      // Piezas que quedan FIRMADAS en esta llamada (creadas o reactivadas). Es lo
+      // que alimenta el desalojo de tentativas de otras propuestas.
+      const espaciosFirmados: number[] = [];
 
       // REACTIVACIONES (raras, en serie): reactivar soft-deleted en vez de crear.
       for (const r of reactivarList) {
@@ -11050,6 +12075,10 @@ export class CampanasController {
           },
         });
         reservasCreadas++;
+        // Reactivar es firmar: la pieza vuelve a ocupar, así que tiene que entrar
+        // al desalojo igual que una reserva nueva. Sin esto, el flujo
+        // quitar→volver a agregar inventario en campaña no desalojaba nada.
+        espaciosFirmados.push(r.espacioId);
       }
 
       // PREFETCH invId padre en bulk (solo para el payload del emit).
@@ -11065,7 +12094,6 @@ export class CampanasController {
       // EJECUCIÓN paralela en lotes de 5 (mismo patrón que propuestas). El SELECT
       // FOR UPDATE dentro de createReservaConLock sigue serializando por-espacio.
       const BATCH_SIZE_CAMP = 5;
-      const espaciosFirmados: number[] = [];
       for (let i = 0; i < workListCamp.length; i += BATCH_SIZE_CAMP) {
         const lote = workListCamp.slice(i, i + BATCH_SIZE_CAMP);
         const resultados = await Promise.all(lote.map(async (w) => {
@@ -11097,10 +12125,10 @@ export class CampanasController {
             espaciosFirmados.push(w.espacioId);
           } else {
             console.warn(`[Race] espacio ${w.espacioId} conflicto de reserva en período`);
-            omitidosDetalleCamp.push({
-              inventario_id: w.invId,
-              motivo: inesperado ? 'Error inesperado al reservar — reintenta' : 'Ocupado en el periodo (lo ganó otra reserva)',
-            });
+            const motivo = lockResult.reason === 'BLOCKED'
+              ? 'Inventario no disponible/inhabilitado'
+              : inesperado ? 'Error inesperado al reservar — reintenta' : 'Ocupado en el periodo (lo ganó otra reserva)';
+            omitidosDetalleCamp.push({ inventario_id: w.invId, motivo });
             reservasOmitidas++;
           }
         }
@@ -11112,8 +12140,18 @@ export class CampanasController {
       // quedaron creadas; solo se pierde el aviso, no la venta.
       if (espaciosFirmados.length > 0) {
         try {
+          // `excludeIdquote` se compara contra solicitudCaras.idquote, que es el
+          // id de la PROPUESTA, no el de la cotización. Pasar cotizacion_id no
+          // excluía a la propia campaña (y podía excluir a una propuesta ajena
+          // cuyo id coincidiera con ese número).
+          const cotProp = campana.cotizacion_id
+            ? await prisma.cotizacion.findUnique({
+                where: { id: campana.cotizacion_id },
+                select: { id_propuesta: true },
+              })
+            : null;
           const desplazadas = await desplazarTentativasEnEspacios(
-            prisma, espaciosFirmados, fechaIni, fechaFinDate, String(campana.cotizacion_id ?? ''),
+            prisma, espaciosFirmados, fechaIni, fechaFinDate, String(cotProp?.id_propuesta ?? ''),
           );
           if (desplazadas.length > 0) {
             await notificarReservasDesplazadas(desplazadas, {
@@ -11142,6 +12180,52 @@ export class CampanasController {
           select: { id: true, codigo_unico: true },
         });
         for (const i of invsOm) codigosOmitidosCamp.set(i.id, i.codigo_unico);
+      }
+
+      // Versionado Vista Compartir: la campaña comparte la misma propuesta
+      // (idquote); si un circuito llego a N/N aqui, guardar su version.
+      if (reservasCreadas > 0 && campana.cotizacion_id) {
+        const cotVer = await prisma.cotizacion.findUnique({
+          where: { id: campana.cotizacion_id },
+          select: { id_propuesta: true },
+        });
+        await evaluarCompletadoSeguro(cotVer?.id_propuesta, {
+          usuarioId: req.user?.userId, usuarioNombre: req.user?.nombre, origen: 'campana.createReservas',
+        });
+      }
+
+      // Audit historial 'Creación de reservas' (hueco previo al caso Oral B:
+      // se auditaba eliminación pero no creación). Espeja a 'Eliminación de reservas'.
+      if (reservasCreadas > 0 && solicitudCaraId) {
+        try {
+          const caraInfo = await prisma.solicitudCaras.findUnique({
+            where: { id: solicitudCaraId },
+            select: { articulo: true, formato: true, inicio_periodo: true },
+          });
+          const catorcena = caraInfo?.inicio_periodo ? await catorcenaLabel(caraInfo.inicio_periodo) : null;
+          const cotProp = campana.cotizacion_id ? await prisma.cotizacion.findUnique({
+            where: { id: campana.cotizacion_id },
+            select: { id_propuesta: true },
+          }) : null;
+          await prisma.historial.create({
+            data: {
+              tipo: 'Campaña',
+              ref_id: cotProp?.id_propuesta || campanaId,
+              accion: 'Creación de reservas',
+              fecha_hora: new Date(),
+              detalles: JSON.stringify({
+                usuario: req.user?.nombre || 'Usuario',
+                usuarioId: req.user?.userId,
+                origen: 'campaña',
+                campaña: campana?.nombre || campanaId,
+                reservas_creadas: reservasCreadas,
+                circuitos: [{ articulo: caraInfo?.articulo, formato: caraInfo?.formato, catorcena }],
+              }),
+            },
+          });
+        } catch (err) {
+          console.error('[audit creación de reservas campaña] fallo:', err);
+        }
       }
 
       res.json({
@@ -11174,11 +12258,33 @@ export class CampanasController {
         return;
       }
 
+      // Bloqueo Ajuste Comercial: Tráfico no elimina mientras el asesor la tiene.
+      const bloqueoACDel = await bloqueoAjusteComercialCampana(prisma, parseInt(req.params.id), req.user?.rol);
+      if (bloqueoACDel) {
+        res.status(403).json({ success: false, error: bloqueoACDel });
+        return;
+      }
+
       // Obtener info de reservas antes de eliminar para historial + emit liberación
       const reservasInfo = await prisma.reservas.findMany({
         where: { id: { in: reservaIds } },
-        select: { id: true, solicitudCaras_id: true, inventario_id: true, estatus: true },
+        select: { id: true, solicitudCaras_id: true, inventario_id: true, estatus: true, APS: true },
       });
+
+      // Guard servidor: una reserva con APS asignado NUNCA se elimina por esta vía
+      // (mismo criterio que la limpieza de duplicados: el APS ya vive en SAP y
+      // quitarla aquí genera desfase). El candado del front solo cubre la cara
+      // seleccionada; el modo Eliminar Masivo arrastraba equivalentes posteados
+      // de otras catorcenas sin revisarlos. Todo-o-nada: no se borra ninguna.
+      const bloqueadasAps = reservasInfo.filter(r => r.APS != null && r.APS > 0);
+      if (bloqueadasAps.length > 0) {
+        res.status(409).json({
+          success: false,
+          error: `${bloqueadasAps.length} reserva(s) tienen APS asignado y no se pueden eliminar (revisar con SAP)`,
+          bloqueadas: bloqueadasAps.map(r => ({ id: r.id, APS: r.APS })),
+        });
+        return;
+      }
       const caraIds = [...new Set(reservasInfo.map(r => r.solicitudCaras_id).filter(Boolean))];
       const carasInfo = caraIds.length > 0 ? await prisma.solicitudCaras.findMany({
         where: { id: { in: caraIds as number[] } },
@@ -11221,6 +12327,13 @@ export class CampanasController {
       const campanaId = parseInt(req.params.id);
       const campana = await prisma.campania.findUnique({ where: { id: campanaId }, select: { nombre: true, cotizacion_id: true } });
       const cotizacion = campana?.cotizacion_id ? await prisma.cotizacion.findUnique({ where: { id: campana.cotizacion_id }, select: { id_propuesta: true } }) : null;
+      // Enriquecer con CATORCENA (feedback Jos: antes solo decía artículo/formato,
+      // no de qué catorcena salían las reservas eliminadas).
+      const circuitosElim = await Promise.all(carasInfo.map(async c => ({
+        articulo: c.articulo,
+        formato: c.formato,
+        catorcena: await catorcenaLabel(c.inicio_periodo),
+      })));
       await prisma.historial.create({
         data: {
           tipo: 'Campaña',
@@ -11232,7 +12345,7 @@ export class CampanasController {
             origen: 'campaña',
             campaña: campana?.nombre || campanaId,
             reservas_eliminadas: reservaIds.length,
-            circuitos: carasInfo.map(c => ({ articulo: c.articulo, formato: c.formato })),
+            circuitos: circuitosElim,
           }),
         },
       });
@@ -11304,18 +12417,37 @@ export class CampanasController {
         where: { id: parseInt(caraId) },
       });
 
+      // Candado Tráfico (server-side): Tráfico no puede modificar tarifa/costo.
+      // Espejo de la regla del front; cierra el bypass por API directa.
+      const bloqTrafUp = cambiosTarifaCostoProhibidos(userRol, data, currentCaraFull);
+      if (bloqTrafUp.length) {
+        logIntentoTrafico({ userId, userName }, caraId, bloqTrafUp, data, currentCaraFull);
+        res.status(403).json({ success: false, error: mensajeBloqueoTrafico(bloqTrafUp) });
+        return;
+      }
+
       // Only recalculate authorization if auth-affecting fields changed (not ciudad/NSE).
       // toFixed(2) en decimales evita falsos positivos por precisión float (ej.
       // 120 * 3327.28 = 399273.59999999997 en JS).
       const decimalEqC = (a: unknown, b: unknown) =>
         parseFloat(String(a)).toFixed(2) === Number(b).toFixed(2);
+      const periodoCambioAuth = currentCaraFull && (
+        (data.inicio_periodo !== undefined && (!currentCaraFull.inicio_periodo || new Date(data.inicio_periodo).getTime() !== new Date(currentCaraFull.inicio_periodo).getTime())) ||
+        (data.fin_periodo !== undefined && (!currentCaraFull.fin_periodo || new Date(data.fin_periodo).getTime() !== new Date(currentCaraFull.fin_periodo).getTime()))
+      );
       const authFieldsChanged = currentCaraFull && (
         (data.caras !== undefined && parseInt(data.caras) !== currentCaraFull.caras) ||
         (data.bonificacion !== undefined && !decimalEqC(data.bonificacion, currentCaraFull.bonificacion)) ||
         (data.tarifa_publica !== undefined && !decimalEqC(data.tarifa_publica, currentCaraFull.tarifa_publica)) ||
         (data.formato !== undefined && data.formato !== currentCaraFull.formato) ||
         (data.tipo !== undefined && data.tipo !== currentCaraFull.tipo) ||
-        (data.articulo !== undefined && data.articulo !== currentCaraFull.articulo)
+        (data.articulo !== undefined && data.articulo !== currentCaraFull.articulo) ||
+        // Cambio de periodo tambien debe recalcular autorizacion: al mover el
+        // circuito a una nueva quincena las reservas se liberan y las caracteristicas
+        // SAP del nuevo periodo (tarifa/caras) pueden exigir DG/DCM. Feedback
+        // Jos 2026-10-06 (campania 81633): el badge Pend. DG aparecia pero no se
+        // creaba la tarea porque authFieldsChanged ignoraba inicio_periodo/fin_periodo.
+        periodoCambioAuth
       );
 
       let autorizacion_dg = currentCaraFull?.autorizacion_dg || 'aprobado';
@@ -11344,7 +12476,8 @@ export class CampanasController {
           bonificacion: bonificacionForAuth,
           costo: data.costo ? parseFloat(data.costo) : 0,
           tarifa_publica: data.tarifa_publica ? parseFloat(data.tarifa_publica) : 0,
-          articulo: data.articulo || null
+          articulo: data.articulo || null,
+          sap_database: await getSapDatabaseDePropuesta(parseInt(String(currentCara.idquote || '0'))),
         }, userId);
         // Direcciones Aprobadas: conservar aprobación si costo/caras no bajan.
         const effCostoCmAuth = data.costo !== undefined && data.costo !== null ? parseFloat(data.costo) : Number(currentCaraFull?.costo || 0);
@@ -11367,6 +12500,14 @@ export class CampanasController {
       const effCcCm = data.caras_contraflujo !== undefined && data.caras_contraflujo !== null ? data.caras_contraflujo : currentCaraFull?.caras_contraflujo;
       const bonifOvCm = bonifCaraOverride(effArtCm, effCarasCm as any, effBonifCm as any, effCfCm as any, effCcCm as any);
 
+      // Invariante RT: caras == caras_flujo + caras_contraflujo (solo RT, no BF/CF/CT).
+      // Normaliza/valida ANTES de persistir; split-only que no suma el total → 400.
+      const rtInvCm = bonifOvCm ? null : rtCarasInvariante(effArtCm, data, currentCaraFull);
+      if (rtInvCm && rtInvCm.ok === false) {
+        res.status(400).json({ success: false, error: rtInvCm.error });
+        return;
+      }
+
       // En update: si el front no manda tipo, preservar el actual de BD
       // (NO defaultear a 'Tradicional' — eso era el bug del caso 70739).
       // Si manda tipo, debe ser Digital o Tradicional explicito.
@@ -11387,20 +12528,33 @@ export class CampanasController {
         tipo: tipoFinal,
         flujo: data.flujo,
         bonificacion: bonifOvCm ? bonifOvCm.bonificacion : data.bonificacion,
-        caras: bonifOvCm ? bonifOvCm.caras : data.caras,
+        caras: bonifOvCm ? bonifOvCm.caras : (rtInvCm ? rtInvCm.caras : data.caras),
         nivel_socioeconomico: data.nivel_socioeconomico,
         formato: data.formato,
         costo: data.costo,
         tarifa_publica: data.tarifa_publica,
-        caras_flujo: bonifOvCm ? bonifOvCm.caras_flujo : data.caras_flujo,
-        caras_contraflujo: bonifOvCm ? bonifOvCm.caras_contraflujo : data.caras_contraflujo,
+        caras_flujo: bonifOvCm ? bonifOvCm.caras_flujo : (rtInvCm ? rtInvCm.caras_flujo : data.caras_flujo),
+        caras_contraflujo: bonifOvCm ? bonifOvCm.caras_contraflujo : (rtInvCm ? rtInvCm.caras_contraflujo : data.caras_contraflujo),
         articulo: data.articulo,
         descuento: data.descuento,
         autorizacion_dg,
         autorizacion_dcm,
       };
-      if (data.inicio_periodo) updateData.inicio_periodo = new Date(data.inicio_periodo);
-      if (data.fin_periodo) updateData.fin_periodo = new Date(data.fin_periodo);
+      // Horario digital: undefined = no tocar; si pasa a Tradicional se limpia (null).
+      updateData.hora_inicio = tipoFinal === 'Tradicional'
+        ? null
+        : (data.hora_inicio === undefined ? undefined : normalizaHoraHHMM(data.hora_inicio));
+      updateData.hora_fin = tipoFinal === 'Tradicional'
+        ? null
+        : (data.hora_fin === undefined ? undefined : normalizaHoraHHMM(data.hora_fin));
+      if (data.inicio_periodo) {
+        // Anclar periodo a su catorcena al editar (evita re-inflar el sc). Ver anclarPeriodoCatorcena.
+        const _anc = await anclarPeriodoCatorcena(prisma, currentCara.idquote, data.inicio_periodo, data.fin_periodo || data.inicio_periodo);
+        updateData.inicio_periodo = _anc.inicio;
+        updateData.fin_periodo = _anc.fin;
+      } else if (data.fin_periodo) {
+        updateData.fin_periodo = new Date(data.fin_periodo);
+      }
       if (data.grupo_rt_bf !== undefined) updateData.grupo_rt_bf = data.grupo_rt_bf || null;
 
       // Cambio de periodo o de ARTÍCULO con reservas: liberar el circuito completo
@@ -11582,6 +12736,11 @@ export class CampanasController {
         mensaje = `Circuito actualizado. ${totalPendientes} circuito(s) requieren autorización.`;
       }
 
+      // Versionado Vista Compartir (cambio de caras/bonificacion puede completar el circuito).
+      await evaluarCompletadoSeguro(currentCara.idquote, {
+        usuarioId: req.user?.userId, usuarioNombre: req.user?.nombre, origen: 'campana.updateCara',
+      });
+
       res.json({
         success: true,
         data: cara,
@@ -11613,6 +12772,13 @@ export class CampanasController {
       // real se resuelve al Guardar (bulkUpdateCaras). Mismo mecanismo que propuestas.
       const deferAuth = data.deferAuth === true || data.deferAuth === 'true';
 
+      // Bloqueo Ajuste Comercial: Tráfico no agrega circuitos mientras el asesor la tiene.
+      const bloqueoACCreateCara = await bloqueoAjusteComercialCampana(prisma, campanaId, req.user?.rol);
+      if (bloqueoACCreateCara) {
+        res.status(403).json({ success: false, error: bloqueoACCreateCara });
+        return;
+      }
+
       // Validar fechas obligatorias.
       if (!data.inicio_periodo || !data.fin_periodo) {
         res.status(400).json({
@@ -11630,6 +12796,30 @@ export class CampanasController {
           error: `El campo 'tipo' es obligatorio y debe ser 'Digital' o 'Tradicional' (recibido: ${data.tipo === undefined ? 'undefined' : `'${data.tipo}'`})`,
         });
         return;
+      }
+
+      // GUARD (caso 81357): una RT con bonificación SIEMPRE debe llevar su línea BF
+      // aparte (par grupo_rt_bf). Rechazar crear una RT con bonificación "embebida"
+      // (bonificacion>0 sin grupo_rt_bf): eso rompe el conteo de bonificadas y el
+      // posteo (la bonif queda como número dentro de la RT, sin línea ni inventario).
+      // No aplica a artículos que llevan la bonificación en sí mismos (BF/CF/CT) ni a
+      // los que no admiten bonif (IM/IN/ESP/ES-). Solo en ALTA — el update se deja
+      // libre para poder EDITAR caras legacy ya embebidas sin bloquearlas.
+      {
+        const artUpGuard = (data.articulo || '').toUpperCase();
+        const esArtBonifOSinBonif =
+          artUpGuard.startsWith('BF') || artUpGuard.startsWith('CF') ||
+          artUpGuard.startsWith('CT') || artUpGuard.startsWith('IM') ||
+          artUpGuard.startsWith('IN') || artUpGuard.startsWith('ESP') ||
+          artUpGuard.startsWith('ES-');
+        const bonifNumGuard = Number(data.bonificacion) || 0;
+        if (!esArtBonifOSinBonif && bonifNumGuard > 0 && !data.grupo_rt_bf) {
+          res.status(400).json({
+            success: false,
+            error: 'Una renta con bonificación debe crear su línea BF aparte (grupo_rt_bf). No se permite la bonificación embebida en la RT.',
+          });
+          return;
+        }
       }
 
       // Obtener la campaña para conseguir el cotizacion_id/propuesta_id
@@ -11715,7 +12905,8 @@ export class CampanasController {
         bonificacion: bonificacionForAuthCr,
         costo: data.costo ? parseFloat(data.costo) : 0,
         tarifa_publica: data.tarifa_publica ? parseFloat(data.tarifa_publica) : 0,
-        articulo: data.articulo || null
+        articulo: data.articulo || null,
+        sap_database: await getSapDatabaseDePropuesta(cotizacion.id_propuesta),
       }, userId);
 
       // BF/CF/CT: conteo total a bonificacion; caras/flujo/contra = 0
@@ -11740,9 +12931,21 @@ export class CampanasController {
         descuento: data.descuento,
         autorizacion_dg: estadoResult.autorizacion_dg,
         autorizacion_dcm: estadoResult.autorizacion_dcm,
+        // Horario diario solo para circuitos digitales (feature Horario inicio/fin).
+        hora_inicio: data.tipo === 'Digital' ? normalizaHoraHHMM(data.hora_inicio) : null,
+        hora_fin: data.tipo === 'Digital' ? normalizaHoraHHMM(data.hora_fin) : null,
       };
-      if (data.inicio_periodo) createData.inicio_periodo = new Date(data.inicio_periodo);
-      if (data.fin_periodo) createData.fin_periodo = new Date(data.fin_periodo);
+      if (data.inicio_periodo) {
+        // Anclar el periodo del sc a su catorcena real: si no, una cara CATORCENA
+        // nace con `fin` inflado (fin de campaña) y el candado (getEspaciosBloqueados,
+        // que filtra por sc.inicio_periodo/fin_periodo) la ve ocupada en varias
+        // catorcenas. Mensual se respeta. Ver anclarPeriodoCatorcena.
+        const _anc = await anclarPeriodoCatorcena(prisma, cotizacion.id_propuesta, data.inicio_periodo, data.fin_periodo || data.inicio_periodo);
+        createData.inicio_periodo = _anc.inicio;
+        createData.fin_periodo = _anc.fin;
+      } else if (data.fin_periodo) {
+        createData.fin_periodo = new Date(data.fin_periodo);
+      }
       if (data.grupo_rt_bf) createData.grupo_rt_bf = data.grupo_rt_bf;
 
       const cara = await prisma.solicitudCaras.create({
@@ -11788,6 +12991,11 @@ export class CampanasController {
       const { registrarCaraNueva } = await import('../utils/historialCaras');
       await registrarCaraNueva(cotizacion.id_propuesta, 'campana', userName, cara.id);
 
+      // Mantener solicitud.presupuesto sincronizado (Jos 2026-11-10, ticket #516).
+      // Las caras creadas desde campaña usan idquote = cotizacion.id_propuesta
+      // = id de la solicitud original en QEB.
+      void recalcularPresupuestoSolicitud(cotizacion.id_propuesta);
+
       // Create authorization tasks if the new cara needs approval.
       // [deferAuth] En borrador NO se crean tareas aquí: se difieren al Guardar
       // (bulkUpdateCaras las crea una sola vez). El badge Pend. es solo informativo.
@@ -11812,6 +13020,12 @@ export class CampanasController {
       if (estadoResult.autorizacion_dg === 'pendiente' || estadoResult.autorizacion_dcm === 'pendiente') {
         mensaje = 'Circuito creado. Requiere autorización antes de asignar inventario.';
       }
+
+      // Versionado Vista Compartir: los circuitos digitales se auto-reservan al
+      // crearse, asi que este alta puede dejar un circuito completo.
+      await evaluarCompletadoSeguro(cotizacion?.id_propuesta, {
+        usuarioId: req.user?.userId, usuarioNombre: req.user?.nombre, origen: 'campana.createCara',
+      });
 
       res.json({
         success: true,
@@ -11856,7 +13070,59 @@ export class CampanasController {
       // Snapshot antes de modificar para historial
       const { snapshotCaras, registrarCambiosCaras } = await import('../utils/historialCaras');
       const allCaraIds = carasToUpdate.map((item: { caraId: string | number }) => parseInt(String(item.caraId)));
+
+      // Candado Tráfico (server-side): si Tráfico intenta cambiar tarifa/costo/caras
+      // de CUALQUIER cara del batch, se rechaza TODO (nada se muta). Espejo del front.
+      if (esTrafico(userRol)) {
+        const actuales = await prisma.solicitudCaras.findMany({
+          where: { id: { in: allCaraIds } },
+          select: { id: true, tarifa_publica: true, costo: true, caras: true },
+        });
+        const mapActuales = new Map(actuales.map((c) => [c.id, c] as const));
+        for (const item of carasToUpdate) {
+          const cid = parseInt(String(item.caraId));
+          const bloq = cambiosTarifaCostoProhibidos(userRol, item.data, mapActuales.get(cid));
+          if (bloq.length) {
+            logIntentoTrafico({ userId, userName }, cid, bloq, item.data, mapActuales.get(cid));
+            res.status(403).json({ success: false, error: mensajeBloqueoTrafico(bloq) });
+            return;
+          }
+        }
+      }
+
+      // Invariante RT (caras == flujo+contra): pre-pass ANTES de mutar nada. Un
+      // cambio de split que no suma el total → 400 limpio (el catch general es 500).
+      // El resultado normalizado se reusa en el loop (rtInvByCara).
+      const rtInvByCara = new Map<number, { caras: number; caras_flujo: number; caras_contraflujo: number }>();
+      {
+        const actualesInv = await prisma.solicitudCaras.findMany({
+          where: { id: { in: allCaraIds } },
+          select: { id: true, articulo: true, caras: true, caras_flujo: true, caras_contraflujo: true },
+        });
+        const mapInv = new Map(actualesInv.map((c) => [c.id, c] as const));
+        for (const item of carasToUpdate) {
+          const cid = parseInt(String(item.caraId));
+          const cur = mapInv.get(cid);
+          const artEffInv = item.data.articulo ?? cur?.articulo;
+          const inv = rtCarasInvariante(artEffInv, item.data, cur);
+          if (inv && inv.ok === false) {
+            res.status(400).json({ success: false, error: `Circuito ${cid}: ${inv.error}` });
+            return;
+          }
+          if (inv && inv.ok) rtInvByCara.set(cid, { caras: inv.caras, caras_flujo: inv.caras_flujo, caras_contraflujo: inv.caras_contraflujo });
+        }
+      }
+
       const beforeSnap = await snapshotCaras(allCaraIds);
+
+      // sap_database del origen (una sola vez): el tabulador UDC evalúa distinto.
+      const propIdBulkCm = await prisma.$queryRawUnsafe<{ id_propuesta: number | null }[]>(
+        `SELECT ct.id_propuesta FROM campania cm INNER JOIN cotizacion ct ON ct.id = cm.cotizacion_id WHERE cm.id = ? LIMIT 1`,
+        campanaId
+      );
+      const sapDbAuthBulkCm = propIdBulkCm[0]?.id_propuesta
+        ? await getSapDatabaseDePropuesta(Number(propIdBulkCm[0].id_propuesta))
+        : null;
 
       // Pre-compute BF bonif map from batch for RT auth evaluation
       const bfBonifByGrupoBulk: Record<number, number> = {};
@@ -11910,7 +13176,10 @@ export class CampanasController {
             (data.tarifa_publica !== undefined && !decimalEqB(data.tarifa_publica, currentCara.tarifa_publica)) ||
             (data.formato !== undefined && data.formato !== currentCara.formato) ||
             (data.tipo !== undefined && data.tipo !== currentCara.tipo) ||
-            (data.articulo !== undefined && data.articulo !== currentCara.articulo)
+            (data.articulo !== undefined && data.articulo !== currentCara.articulo) ||
+            // Cambio de periodo tambien recalcula autorizacion (ver fix equivalente
+            // en updateCara). Feedback Jos 2026-10-06 campania 81633.
+            periodoCambioBk
           );
 
           let autorizacion_dg = currentCara?.autorizacion_dg || 'aprobado';
@@ -11946,7 +13215,8 @@ export class CampanasController {
               bonificacion: bonificacionForAuthBulk,
               costo: data.costo ? parseFloat(data.costo) : 0,
               tarifa_publica: data.tarifa_publica ? parseFloat(data.tarifa_publica) : 0,
-              articulo: data.articulo || null
+              articulo: data.articulo || null,
+              sap_database: sapDbAuthBulkCm,
             }, userId);
             // Direcciones Aprobadas: conservar aprobación si costo/caras no bajan.
             const effCostoBulkAuth = data.costo !== undefined && data.costo !== null ? parseFloat(data.costo) : Number(currentCara?.costo || 0);
@@ -11967,6 +13237,8 @@ export class CampanasController {
           const effCfCmBk = data.caras_flujo !== undefined && data.caras_flujo !== null ? data.caras_flujo : currentCara?.caras_flujo;
           const effCcCmBk = data.caras_contraflujo !== undefined && data.caras_contraflujo !== null ? data.caras_contraflujo : currentCara?.caras_contraflujo;
           const bonifOvCmBk = bonifCaraOverride(effArtCmBk, effCarasCmBk as any, effBonifCmBk as any, effCfCmBk as any, effCcCmBk as any);
+          // Invariante RT ya validado/normalizado en el pre-pass.
+          const rtInvCmBk = bonifOvCmBk ? undefined : rtInvByCara.get(parseInt(caraId));
 
           // En bulk update: preservar tipo actual si el front no lo manda.
           // NO defaultear a 'Tradicional'. Si manda valor, validar.
@@ -11983,20 +13255,33 @@ export class CampanasController {
             tipo: tipoFinalBulk,
             flujo: data.flujo,
             bonificacion: bonifOvCmBk ? bonifOvCmBk.bonificacion : data.bonificacion,
-            caras: bonifOvCmBk ? bonifOvCmBk.caras : data.caras,
+            caras: bonifOvCmBk ? bonifOvCmBk.caras : (rtInvCmBk ? rtInvCmBk.caras : data.caras),
             nivel_socioeconomico: data.nivel_socioeconomico,
             formato: data.formato,
             costo: data.costo,
             tarifa_publica: data.tarifa_publica,
-            caras_flujo: bonifOvCmBk ? bonifOvCmBk.caras_flujo : data.caras_flujo,
-            caras_contraflujo: bonifOvCmBk ? bonifOvCmBk.caras_contraflujo : data.caras_contraflujo,
+            caras_flujo: bonifOvCmBk ? bonifOvCmBk.caras_flujo : (rtInvCmBk ? rtInvCmBk.caras_flujo : data.caras_flujo),
+            caras_contraflujo: bonifOvCmBk ? bonifOvCmBk.caras_contraflujo : (rtInvCmBk ? rtInvCmBk.caras_contraflujo : data.caras_contraflujo),
             articulo: data.articulo,
             descuento: data.descuento,
             autorizacion_dg,
             autorizacion_dcm,
           };
-          if (data.inicio_periodo) updateData.inicio_periodo = new Date(data.inicio_periodo);
-          if (data.fin_periodo) updateData.fin_periodo = new Date(data.fin_periodo);
+          // Horario digital (bulk): undefined = no tocar; Tradicional limpia a null.
+          updateData.hora_inicio = tipoFinalBulk === 'Tradicional'
+            ? null
+            : (data.hora_inicio === undefined ? undefined : normalizaHoraHHMM(data.hora_inicio));
+          updateData.hora_fin = tipoFinalBulk === 'Tradicional'
+            ? null
+            : (data.hora_fin === undefined ? undefined : normalizaHoraHHMM(data.hora_fin));
+          if (data.inicio_periodo) {
+            // Anclar periodo del sc a su catorcena (bulk). Ver anclarPeriodoCatorcena.
+            const _anc = await anclarPeriodoCatorcena(prisma, currentCara?.idquote, data.inicio_periodo, data.fin_periodo || data.inicio_periodo);
+            updateData.inicio_periodo = _anc.inicio;
+            updateData.fin_periodo = _anc.fin;
+          } else if (data.fin_periodo) {
+            updateData.fin_periodo = new Date(data.fin_periodo);
+          }
           if (data.grupo_rt_bf !== undefined) updateData.grupo_rt_bf = data.grupo_rt_bf || null;
 
           const updatedCara = await tx.solicitudCaras.update({
@@ -12043,6 +13328,13 @@ export class CampanasController {
       const firstCaraForRef = await prisma.solicitudCaras.findUnique({ where: { id: allCaraIds[0] }, select: { idquote: true } });
       const refIdHist = parseInt(firstCaraForRef?.idquote || '0');
       if (refIdHist) await registrarCambiosCaras(refIdHist, 'campana', userName, beforeSnap, allCaraIds);
+
+      // Recalcular solicitud.presupuesto para la solicitud afectada
+      // (Jos 2026-11-10, ticket #516). En campañas todas las caras editadas
+      // pertenecen a una misma propuesta/solicitud (idquote compartido).
+      if (firstCaraForRef?.idquote) {
+        void recalcularPresupuestoSolicitud(firstCaraForRef.idquote);
+      }
 
       // Historial: reservas liberadas por cambio de periodo y/o de artículo
       if (totalReservasLiberadas > 0 && refIdHist) {
@@ -12098,6 +13390,12 @@ export class CampanasController {
 
       console.log(`[campanas.bulkUpdateCaras] Done. ${updatedCaras.length} updated, pendientes: ${autorizacion.tienePendientes}`);
 
+      // Versionado Vista Compartir: la edicion masiva redistribuye reservas de
+      // circuito, asi que puede dejar circuitos completos.
+      await evaluarCompletadoSeguro(idquote, {
+        usuarioId: req.user?.userId, usuarioNombre: req.user?.nombre, origen: 'campana.bulkUpdateCaras',
+      });
+
       res.json({
         success: true,
         data: updatedCaras,
@@ -12120,6 +13418,14 @@ export class CampanasController {
       const { caraId } = req.params;
       const id = parseInt(caraId);
       const eliminarGrupo = req.query.eliminarGrupo === 'true' || req.body?.eliminarGrupo === true;
+
+      // Bloqueo Ajuste Comercial: Tráfico no elimina circuitos mientras el asesor
+      // la tiene. OJO: aquí `id` es la CARA — la campaña viene en req.params.id.
+      const bloqueoACDelCara = await bloqueoAjusteComercialCampana(prisma, parseInt(req.params.id), req.user?.rol);
+      if (bloqueoACDelCara) {
+        res.status(403).json({ success: false, error: bloqueoACDelCara });
+        return;
+      }
 
       let idsToDelete: number[] = [id];
       if (eliminarGrupo) {
@@ -12167,6 +13473,21 @@ export class CampanasController {
       if (sinAutorizacion) {
         const r = await ejecutarEliminacionCarasCampana(idsToDelete, req.user?.nombre || 'Usuario');
         res.json({ success: true, message: 'Cara eliminada', eliminadas: r.eliminadas });
+        return;
+      }
+
+      // Excepción puntual: Luis Alberto Flores Pedraza, y SOLO para artículos de
+      // CORTESÍA (prefijo CT-), no pasa por autorización — borra al momento.
+      // (Pedido de negocio; aplica solo a ese usuario y solo a sus cortesías.)
+      const normNombreUsr = (s: string | null | undefined): string =>
+        (s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim().replace(/\s+/g, ' ');
+      const esLuisCortesias =
+        normNombreUsr(req.user?.nombre) === 'luis alberto flores pedraza' &&
+        carasParaHistorial.length > 0 &&
+        carasParaHistorial.every(c => /^\s*CT-/i.test(String(c.articulo || '')));
+      if (esLuisCortesias) {
+        const r = await ejecutarEliminacionCarasCampana(idsToDelete, req.user?.nombre || 'Usuario');
+        res.json({ success: true, message: 'Cara eliminada (excepción cortesías)', eliminadas: r.eliminadas });
         return;
       }
 
@@ -12307,7 +13628,7 @@ export class CampanasController {
       const savedFiles: string[] = [];
       const insertedPairs = new Set<string>();
       for (const archivo of archivos) {
-        const { archivo: archivoUrl, nota, spot, nombre_arte, estatus_operaciones, nombre_generico } = archivo;
+        const { archivo: archivoUrl, nota, spot, nombre_arte, estatus_operaciones, nombre_generico, cantidad_inicial } = archivo;
 
         // Asegurar que el archivo está almacenado
         const archivoFinal = await ensureStoredFileUrl(
@@ -12342,6 +13663,40 @@ export class CampanasController {
             estatus_operaciones = COALESCE(VALUES(estatus_operaciones), estatus_operaciones),
             nombre_generico = COALESCE(VALUES(nombre_generico), nombre_generico)
         `, campanaId, archivoFinal, nombreArteVal, nota.trim(), estatusOpVal, nombreGenericoVal, userId || null);
+
+        // Alta inicial del almacen si el usuario capturo cantidad en el modal
+        // de carga (feedback Jos 2026-11-05 — fase 1 cierre). Se omite si
+        // cantidad_inicial no viene o es 0. Idempotente por tarea = null:
+        // revisa si ya hay una alta_inicial previa para este arte, si no, la
+        // crea. Asi reimprimir el modal con el mismo archivo no duplica.
+        const cantInicial = Number(cantidad_inicial);
+        if (Number.isFinite(cantInicial) && cantInicial > 0) {
+          try {
+            const biblio = await prisma.biblioteca_artes.findUnique({
+              where: { campania_id_archivo: { campania_id: campanaId, archivo: archivoFinal } },
+              select: { id: true },
+            });
+            if (biblio) {
+              const yaAlta = await prisma.almacen_artes_movimientos.findFirst({
+                where: { biblioteca_artes_id: biblio.id, tipo: 'alta_inicial' },
+                select: { id: true },
+              });
+              if (!yaAlta) {
+                await registrarMovimiento(prisma, {
+                  biblioteca_artes_id: biblio.id,
+                  campania_id: campanaId,
+                  tipo: 'alta_inicial',
+                  cantidad: cantInicial,
+                  usuario_id: userId ?? null,
+                  usuario_nombre: userName,
+                  nota: 'Alta inicial al cargar el arte en el Versionario',
+                });
+              }
+            }
+          } catch (errAlm) {
+            console.error('Almacen Artes alta_inicial fallo (no bloquea):', errAlm);
+          }
+        }
       }
 
       // Actualizar reservas.archivo con la primera imagen (para fallback y preview)

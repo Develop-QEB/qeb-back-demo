@@ -113,16 +113,48 @@ export const ESTATUS_TENTATIVO = [
   'Bonificado',
 ] as const;
 
+// BLOQUEADO = apartado EXCLUSIVO de propuesta (candado de Tráfico, feature
+// "bloquear circuitos" 2026-11). Se comporta como FIRME para OCUPAR el espacio:
+// bloquea el alta (no se puede duplicar) y NO se puede desplazar/robar — pero NO
+// es una venta (no cuenta como Vendido en reportes/SAP). Al pase a ventas se
+// convierte a Vendido / Vendido bonificado. Reversible: al quitarlo regresa a
+// Reservado / Bonificado (multireserva).
+export const ESTATUS_BLOQUEADO = [
+  'Reservado Bloqueado',
+  'Bonificado Bloqueado',
+] as const;
+
+// Mapas de ida/vuelta entre el hold tentativo y su variante bloqueada.
+export const ESTATUS_A_BLOQUEADO: Record<string, string> = {
+  Reservado: 'Reservado Bloqueado',
+  Bonificado: 'Bonificado Bloqueado',
+};
+export const ESTATUS_DESDE_BLOQUEADO: Record<string, string> = {
+  'Reservado Bloqueado': 'Reservado',
+  'Bonificado Bloqueado': 'Bonificado',
+};
+
+// OCUPA = firme (vendido) + bloqueado (apartado exclusivo de propuesta). Ambos
+// impiden que OTRA propuesta/campaña aparte la misma pieza en el período; los
+// tentativos NO. Este es el set correcto para el candado de alta y disponibles.
+export const ESTATUS_OCUPA = [
+  ...ESTATUS_FIRME,
+  ...ESTATUS_BLOQUEADO,
+] as const;
+
 // Estatus que HOY impiden reusar un espacio físico tradicional en el mismo
-// período. Unión firme+tentativo = lista histórica → comportamiento sin cambios.
+// período. Unión firme+bloqueado+tentativo = lista histórica (ahora incluye el
+// bloqueado, que bloquea aún más que un tentativo).
 // IMPORTANTE: alinear con `getDisponibles` en inventarios.controller.ts.
 export const ESTATUS_QUE_BLOQUEAN = [
   ...ESTATUS_FIRME,
+  ...ESTATUS_BLOQUEADO,
   ...ESTATUS_TENTATIVO,
 ] as const;
 
 // Listas listas para interpolar en SQL raw (valores constantes → sin inyección).
 export const ESTATUS_FIRME_SQL = ESTATUS_FIRME.map((e) => `'${e}'`).join(',');
+export const ESTATUS_OCUPA_SQL = ESTATUS_OCUPA.map((e) => `'${e}'`).join(',');
 export const ESTATUS_QUE_BLOQUEAN_SQL = ESTATUS_QUE_BLOQUEAN.map((e) => `'${e}'`).join(',');
 
 /** ¿El estatus de una reserva OCUPA físicamente el espacio (venta firme)? */
@@ -135,6 +167,11 @@ export function esEstatusTentativo(estatus: string | null | undefined): boolean 
   return !!estatus && (ESTATUS_TENTATIVO as readonly string[]).includes(estatus);
 }
 
+/** ¿El estatus es un apartado EXCLUSIVO/bloqueado de propuesta (ocupa, no es venta)? */
+export function esEstatusBloqueado(estatus: string | null | undefined): boolean {
+  return !!estatus && (ESTATUS_BLOQUEADO as readonly string[]).includes(estatus);
+}
+
 /**
  * ¿El artículo de la cara ocupa el espacio físico? Los IM- (impresión) NO
  * ocupan (son producción); el resto (RT/BF/CF/CT/IN) sí. Digital se exenta
@@ -143,6 +180,51 @@ export function esEstatusTentativo(estatus: string | null | undefined): boolean 
 export function articuloOcupaInventario(articulo: string | null | undefined): boolean {
   if (!articulo) return true; // conservador: sin artículo, asumimos que ocupa
   return !/^\s*IM-/i.test(articulo);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// BLOQUEO ADMINISTRATIVO del inventario (inventarios.estatus).
+//
+// Clasificaciones que se comportan IGUAL para efectos de ocupación: la pieza
+// NO se puede utilizar/reservar, sale de disponibles y del mapa, y al aplicarse
+// se liberan sus reservas actuales/futuras. La diferencia es solo de etiqueta.
+// Cualquier check de "¿se puede usar esta pieza?" debe pasar por estas
+// constantes — no comparar contra un valor suelto.
+//
+// 'No Disponible' es el nombre nuevo de 'Bloqueado' (rename oct-2026). 'Bloqueado'
+// se queda en la lista como sinónimo legacy: siguen existiendo filas con ese valor
+// hasta que corra la migración de datos (y clientes/scripts viejos que lo mandan).
+// NUNCA quitarlo de aquí — hacerlo volvería reservables las piezas legacy.
+// ─────────────────────────────────────────────────────────────────────────────
+export const ESTATUS_INVENTARIO_BLOQUEO = ['No Disponible', 'Bloqueado', 'Inhabilitado'] as const;
+export type TipoBloqueoInventario = (typeof ESTATUS_INVENTARIO_BLOQUEO)[number];
+
+/**
+ * Expande el valor de un filtro `?estatus=` de inventarios: 'No Disponible' y
+ * 'Bloqueado' son el MISMO concepto (rename), así que filtrar por cualquiera de
+ * los dos debe traer ambos (filas migradas + legacy). Los demás valores pasan
+ * tal cual.
+ */
+export function expandEstatusInventarioFiltro(estatus: string): string[] {
+  return estatus === 'No Disponible' || estatus === 'Bloqueado'
+    ? ['No Disponible', 'Bloqueado']
+    : [estatus];
+}
+
+// Bloqueo + 'Inactivo' (fantasmas archivados): todo lo que NO se puede ocupar.
+export const ESTATUS_INVENTARIO_NO_UTILIZABLE = [...ESTATUS_INVENTARIO_BLOQUEO, 'Inactivo'] as const;
+
+export const ESTATUS_INVENTARIO_BLOQUEO_SQL = ESTATUS_INVENTARIO_BLOQUEO.map((e) => `'${e}'`).join(',');
+export const ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL = ESTATUS_INVENTARIO_NO_UTILIZABLE.map((e) => `'${e}'`).join(',');
+
+/** ¿El inventario está bloqueado administrativamente (Bloqueado o Inhabilitado)? */
+export function esInventarioBloqueado(estatus: string | null | undefined): boolean {
+  return !!estatus && (ESTATUS_INVENTARIO_BLOQUEO as readonly string[]).includes(estatus);
+}
+
+/** ¿El inventario NO se puede utilizar/ocupar (Bloqueado, Inhabilitado o Inactivo)? */
+export function esInventarioNoUtilizable(estatus: string | null | undefined): boolean {
+  return !!estatus && (ESTATUS_INVENTARIO_NO_UTILIZABLE as readonly string[]).includes(estatus);
 }
 
 type TxClient = PrismaClient | Prisma.TransactionClient;
@@ -186,7 +268,8 @@ export async function getEspaciosBloqueados(
      FROM reservas rv
      INNER JOIN solicitudCaras sc ON sc.id = rv.solicitudCaras_id
      WHERE rv.deleted_at IS NULL
-       AND rv.estatus IN (${ESTATUS_FIRME_SQL})
+       -- Ocupan: firmes (vendidas) + bloqueadas (apartado exclusivo de propuesta).
+       AND rv.estatus IN (${ESTATUS_OCUPA_SQL})
        -- IM (impresión) no ocupa el espacio físico → no bloquea.
        AND (sc.articulo IS NULL OR sc.articulo NOT LIKE 'IM-%')
        AND sc.inicio_periodo <= ?
@@ -243,36 +326,48 @@ export async function createReservaConLock(
   // para el payload del emit, no afecta la correctitud de la reserva). Si no
   // viene (undefined), se consulta como antes — los callers viejos no cambian.
   cachedInvId?: number | null,
-): Promise<{ ok: true; reserva: { id: number } } | { ok: false; reason: 'OCCUPIED' }> {
+): Promise<{ ok: true; reserva: { id: number } } | { ok: false; reason: 'OCCUPIED' | 'BLOCKED' }> {
   const espacioId = Number(data.inventario_id);
   try {
     const reserva = await defaultPrisma.$transaction(async (tx) => {
       // Lock de fila sobre el espacio. Concurrentes en mismo espacio esperan.
       await tx.$executeRawUnsafe('SELECT id FROM espacio_inventario WHERE id = ? FOR UPDATE', espacioId);
 
-      // Si el inventario es Digital, no aplica conflicto (es infinito).
-      const invRow = await tx.$queryRawUnsafe<{ td: string | null }[]>(
-        `SELECT i.tradicional_digital AS td
+      // Estatus + tipo del inventario padre (mismo SELECT, con el espacio ya
+      // bloqueado por el FOR UPDATE de arriba → lectura consistente).
+      const invRow = await tx.$queryRawUnsafe<{ td: string | null; estatus: string | null }[]>(
+        `SELECT i.tradicional_digital AS td, i.estatus AS estatus
          FROM espacio_inventario ei
          INNER JOIN inventarios i ON i.id = ei.inventario_id
          WHERE ei.id = ? LIMIT 1`,
         espacioId
       );
+
+      // CANDADO DE ESTATUS: una pieza No Disponible/Bloqueado/Inhabilitado/Inactivo NO se puede
+      // reservar, aunque el front la mande (p. ej. un circuito borrador que la
+      // traía desde antes de inhabilitarla, o un request stale). getDisponibles ya
+      // la excluye del listado; esto es el candado DURO del lado servidor que cierra
+      // ese hueco de borde. Aplica también a Digital: inhabilitada es inhabilitada.
+      if (esInventarioNoUtilizable(invRow[0]?.estatus)) {
+        throw new Error('INVENTARIO_BLOQUEADO');
+      }
+
       const isDigital = invRow[0]?.td === 'Digital';
 
       if (!isDigital) {
         const excludeFilter = excludeCaraIds && excludeCaraIds.length > 0
           ? `AND rv.solicitudCaras_id NOT IN (${excludeCaraIds.map(() => '?').join(',')})`
           : '';
-        // Solo choca contra reservas FIRMES (vendidas). Las tentativas de otras
-        // propuestas (Reservado/Bonificado) NO bloquean → se permiten duplicados
-        // en propuestas; el ganador se resuelve al vender.
+        // Choca contra reservas que OCUPAN: firmes (vendidas) + bloqueadas
+        // (apartado exclusivo de propuesta). Las tentativas de otras propuestas
+        // (Reservado/Bonificado) NO bloquean → se permiten duplicados en
+        // propuestas; el ganador se resuelve al vender o al bloquear.
         const conflict = await tx.$queryRawUnsafe<{ c: bigint }[]>(
           `SELECT COUNT(*) c FROM reservas rv
            INNER JOIN solicitudCaras sc ON sc.id = rv.solicitudCaras_id
            WHERE rv.inventario_id = ?
              AND rv.deleted_at IS NULL
-             AND rv.estatus IN (${ESTATUS_FIRME_SQL})
+             AND rv.estatus IN (${ESTATUS_OCUPA_SQL})
              AND (sc.articulo IS NULL OR sc.articulo NOT LIKE 'IM-%')
              AND sc.inicio_periodo <= ?
              AND sc.fin_periodo >= ?
@@ -337,6 +432,9 @@ export async function createReservaConLock(
   } catch (err) {
     if ((err as Error).message === 'ESPACIO_OCUPADO') {
       return { ok: false, reason: 'OCCUPIED' };
+    }
+    if ((err as Error).message === 'INVENTARIO_BLOQUEADO') {
+      return { ok: false, reason: 'BLOCKED' };
     }
     throw err;
   }
@@ -417,7 +515,10 @@ interface EvictRow {
 export async function venderReservasPropuestaConGuardian(
   tx: Prisma.TransactionClient,
   propuestaId: number,
-): Promise<{ vendidas: number; desplazadas: DesplazadaInfo[] }> {
+  // `vendidasIds` = las reservas que CRUZARON de propuesta a campaña en este
+  // pase a ventas. Las guarda pase-ventas.service para que la Vista Compartir
+  // distinga lo que se vino de la propuesta de lo agregado luego en campaña.
+): Promise<{ vendidas: number; vendidasIds: number[]; desplazadas: DesplazadaInfo[]; conflictivas: number }> {
   // Reservas tentativas de la propuesta. `reservas.inventario_id` es polimórfico
   // (espacio_inventario.id o inventarios.id) → se resuelve por COALESCE para
   // saber si es Digital y su codigo_unico. ORDER BY espacio para bloquear siempre
@@ -435,7 +536,9 @@ export async function venderReservasPropuestaConGuardian(
      LEFT JOIN inventarios invD ON invD.id = r.inventario_id
      WHERE sc.idquote = CAST(? AS CHAR)
        AND r.deleted_at IS NULL
-       AND r.estatus IN ('Reservado','Bonificado')
+       -- Incluye las BLOQUEADAS: un circuito bloqueado por Tráfico también cruza
+       -- a venta ('Reservado Bloqueado'→Vendido, 'Bonificado Bloqueado'→Vendido bonificado).
+       AND r.estatus IN ('Reservado','Bonificado','Reservado Bloqueado','Bonificado Bloqueado')
      ORDER BY r.inventario_id`,
     propuestaId,
   );
@@ -446,13 +549,17 @@ export async function venderReservasPropuestaConGuardian(
   const idsVendidoBon: number[] = [];
   const ocupaEspacios = new Set<number>();
   for (const t of tentativas) {
-    if (t.estatus === 'Bonificado') idsVendidoBon.push(t.reserva_id);
+    // Bonificado y Bonificado Bloqueado → Vendido bonificado; el resto → Vendido.
+    if (t.estatus === 'Bonificado' || t.estatus === 'Bonificado Bloqueado') idsVendidoBon.push(t.reserva_id);
     else idsVendido.push(t.reserva_id);
     if (!Number(t.es_digital) && !Number(t.es_im)) ocupaEspacios.add(t.espacio_id);
   }
 
   const desplazadas: DesplazadaInfo[] = [];
   const idsAEvictar: number[] = [];
+  // Piezas de ESTA propuesta que ya se vendieron firme en OTRA campaña: se
+  // quitan (no se venden aquí) en vez de abortar la aprobación. Ver más abajo.
+  const idsConflicto = new Set<number>();
 
   // BATCH: en vez de 3 queries por reserva (lock+check+evict) en serie —que a 120
   // reservas contra BD remota revienta los 30s de la tx— hacemos ~3 queries TOTAL.
@@ -481,27 +588,25 @@ export async function venderReservasPropuestaConGuardian(
        LEFT JOIN inventarios invE ON invE.id = ei.inventario_id
        LEFT JOIN inventarios invD ON invD.id = r.inventario_id
        INNER JOIN reservas r2 ON r2.inventario_id = r.inventario_id
-         AND r2.deleted_at IS NULL AND r2.estatus IN (${ESTATUS_FIRME_SQL})
+         -- Conflicto = la pieza ya la OCUPA otra cotización (vendida O bloqueada).
+         AND r2.deleted_at IS NULL AND r2.estatus IN (${ESTATUS_OCUPA_SQL})
        INNER JOIN solicitudCaras sc2 ON sc2.id = r2.solicitudCaras_id
          AND sc2.idquote <> CAST(? AS CHAR)
          AND sc2.inicio_periodo <= sc.fin_periodo AND sc2.fin_periodo >= sc.inicio_periodo
        WHERE sc.idquote = CAST(? AS CHAR)
-         AND r.deleted_at IS NULL AND r.estatus IN ('Reservado','Bonificado')
+         AND r.deleted_at IS NULL AND r.estatus IN ('Reservado','Bonificado','Reservado Bloqueado','Bonificado Bloqueado')
          AND COALESCE(invE.tradicional_digital, invD.tradicional_digital) = 'Tradicional'
          AND (sc.articulo IS NULL OR sc.articulo NOT LIKE 'IM-%')`,
       propuestaId, propuestaId,
     );
 
-    // Fail-closed: cualquier conflicto aborta TODA la venta (la tx se revierte).
-    if (conflictRows.length > 0) {
-      throw new VentaConflictoError(conflictRows.map(x => ({
-        reservaId: x.reserva_id,
-        espacioId: x.espacio_id,
-        codigoUnico: x.codigo_unico,
-        inicioPeriodo: String(x.inicio),
-        finPeriodo: String(x.fin),
-      })));
-    }
+    // Feedback jefe 2026-09-08: las piezas que YA se vendieron firme en OTRA
+    // campaña NO deben BLOQUEAR la aprobación. En vez de abortar (antes:
+    // VentaConflictoError, respondía 409 "N piezas ya se vendieron"), se QUITAN
+    // de esta propuesta: NO se venden aquí (se excluyen del flip) y se
+    // soft-deletean. La propuesta se aprueba igual y puede quedar incompleta.
+    // Sigue sin haber doble venta: esas piezas se quedan con la otra campaña.
+    for (const x of conflictRows) idsConflicto.add(Number(x.reserva_id));
 
     // 3) Desplazamiento (1 query): tentativas de OTRAS propuestas sobre las piezas
     //    ganadas → se soft-deletean y se devuelven para notificar.
@@ -523,11 +628,19 @@ export async function venderReservasPropuestaConGuardian(
        INNER JOIN solicitudCaras sc2 ON sc2.id = r2.solicitudCaras_id
          AND sc2.idquote <> CAST(? AS CHAR)
          AND sc2.inicio_periodo <= sc.fin_periodo AND sc2.fin_periodo >= sc.inicio_periodo
-         -- No robar reservas de una CAMPAÑA (es venta): solo se desplazan holds de
-         -- propuestas que aún NO son campaña (bug 81279).
+         -- No robar reservas de una propuesta YA VENDIDA (bug 81279).
+         -- OJO: NO basta con que exista fila en campania. Esa fila se crea junto
+         -- con la cotización (solicitudes.controller, "5. Create campania", status
+         -- 'inactiva'), así que TODA propuesta tiene una desde que nace y este
+         -- guardia terminaba excluyendo al 100% de ellas → el desplazamiento nunca
+         -- ocurría. Lo que identifica una venta real es la aprobación.
          AND NOT EXISTS (
-           SELECT 1 FROM campania cam2 INNER JOIN cotizacion cot2 ON cot2.id = cam2.cotizacion_id
-            WHERE cot2.id_propuesta = CAST(sc2.idquote AS UNSIGNED))
+           SELECT 1 FROM campania cam2
+             INNER JOIN cotizacion cot2 ON cot2.id = cam2.cotizacion_id
+             INNER JOIN propuesta p2 ON p2.id = cot2.id_propuesta
+            WHERE cot2.id_propuesta = CAST(sc2.idquote AS UNSIGNED)
+              AND (cam2.fecha_aprobacion IS NOT NULL
+                   OR p2.status IN ('Aprobada', 'Pase a ventas')))
        WHERE sc.idquote = CAST(? AS CHAR)
          AND r.deleted_at IS NULL AND r.estatus IN ('Reservado','Bonificado')
          AND COALESCE(invE.tradicional_digital, invD.tradicional_digital) = 'Tradicional'
@@ -550,18 +663,28 @@ export async function venderReservasPropuestaConGuardian(
     }
   }
 
-  // Flip (batch) + soft-delete de desplazadas (batch).
-  if (idsVendido.length > 0) {
-    await tx.reservas.updateMany({ where: { id: { in: idsVendido } }, data: { estatus: 'Vendido' } });
+  // Excluir del flip las piezas en conflicto (perdieron contra otra campaña firme).
+  const vendido = idsVendido.filter(id => !idsConflicto.has(id));
+  const vendidoBon = idsVendidoBon.filter(id => !idsConflicto.has(id));
+
+  // Flip (batch) + soft-delete de desplazadas y de las conflictivas (batch).
+  if (vendido.length > 0) {
+    await tx.reservas.updateMany({ where: { id: { in: vendido } }, data: { estatus: 'Vendido' } });
   }
-  if (idsVendidoBon.length > 0) {
-    await tx.reservas.updateMany({ where: { id: { in: idsVendidoBon } }, data: { estatus: 'Vendido bonificado' } });
+  if (vendidoBon.length > 0) {
+    await tx.reservas.updateMany({ where: { id: { in: vendidoBon } }, data: { estatus: 'Vendido bonificado' } });
   }
-  if (idsAEvictar.length > 0) {
-    await tx.reservas.updateMany({ where: { id: { in: idsAEvictar } }, data: { deleted_at: new Date() } });
+  const idsRemovidas = [...new Set<number>([...idsAEvictar, ...idsConflicto])];
+  if (idsRemovidas.length > 0) {
+    await tx.reservas.updateMany({ where: { id: { in: idsRemovidas } }, data: { deleted_at: new Date() } });
   }
 
-  return { vendidas: idsVendido.length + idsVendidoBon.length, desplazadas };
+  return {
+    vendidas: vendido.length + vendidoBon.length,
+    vendidasIds: [...vendido, ...vendidoBon],
+    desplazadas,
+    conflictivas: idsConflicto.size,
+  };
 }
 
 /**
@@ -606,11 +729,17 @@ export async function desplazarTentativasEnEspacios(
        AND sc2.inicio_periodo <= ? AND sc2.fin_periodo >= ?
        AND COALESCE(invE.tradicional_digital, invD.tradicional_digital) = 'Tradicional'
        AND (sc2.articulo IS NULL OR sc2.articulo NOT LIKE 'IM-%')
-       -- No robar reservas de una CAMPAÑA (es venta): solo holds de propuestas
-       -- que aún NO son campaña (bug 81279).
+       -- No robar reservas de una propuesta YA VENDIDA (bug 81279). Mismo criterio
+       -- que en venderReservasPropuestaConGuardian: la sola existencia de la fila
+       -- en campania NO sirve (se crea junto con la cotización, así que la tienen
+       -- todas); lo que marca una venta real es la aprobación.
        AND NOT EXISTS (
-         SELECT 1 FROM campania cam2 INNER JOIN cotizacion cot2 ON cot2.id = cam2.cotizacion_id
-          WHERE cot2.id_propuesta = CAST(sc2.idquote AS UNSIGNED))`,
+         SELECT 1 FROM campania cam2
+           INNER JOIN cotizacion cot2 ON cot2.id = cam2.cotizacion_id
+           INNER JOIN propuesta p2 ON p2.id = cot2.id_propuesta
+          WHERE cot2.id_propuesta = CAST(sc2.idquote AS UNSIGNED)
+            AND (cam2.fecha_aprobacion IS NOT NULL
+                 OR p2.status IN ('Aprobada', 'Pase a ventas')))`,
     ...espacios, fechaFin, fechaInicio,
   );
   if (rows.length === 0) return [];
@@ -642,7 +771,7 @@ export interface DesplazamientoContexto {
   usuarioId?: number;
   campanaId?: number;      // campaña/propuesta GANADORA (a donde se fueron las piezas)
   campanaNombre?: string;
-  origen?: 'campana' | 'aprobacion';
+  origen?: 'campana' | 'aprobacion' | 'bloqueo';
 }
 
 /**
@@ -747,10 +876,18 @@ export async function notificarReservasDesplazadas(
     // su inventario FIRME no se le quita — lo único desplazable es un hold tentativo, que
     // en una campaña ya no debería existir (esos deben estar en 'Vendido bonificado').
     // Se sigue avisando (tarea/notificación/historial), solo NO se toca el status.
+    // OJO: la sola existencia de la fila en campania NO sirve como criterio. Esa
+    // fila se crea junto con la cotización (status 'inactiva'), así que TODA
+    // propuesta la tiene desde que nace y este guard dejaba el status congelado
+    // para todas. "Ya es campaña" = ya hubo pase a ventas: fecha_aprobacion
+    // llena o status Aprobada/Pase a ventas. Mismo criterio que el guard del
+    // desalojo en venderReservasPropuestaConGuardian / desplazarTentativasEnEspacios.
     const campRows = await defaultPrisma.$queryRawUnsafe<{ c: bigint }[]>(
       `SELECT COUNT(*) c FROM campania cam
          INNER JOIN cotizacion cot ON cot.id = cam.cotizacion_id
-        WHERE cot.id_propuesta = ?`,
+         INNER JOIN propuesta p ON p.id = cot.id_propuesta
+        WHERE cot.id_propuesta = ?
+          AND (cam.fecha_aprobacion IS NOT NULL OR p.status IN ('Aprobada', 'Pase a ventas'))`,
       parseInt(idquote),
     );
     const yaEsCampania = Number(campRows[0]?.c ?? 0) > 0;
@@ -880,10 +1017,153 @@ export async function notificarReservasDesplazadas(
             reservas_eliminadas: totalDesplazadas,
             motivo: ganadorEsCampana
               ? `Se reservaron ${totalDesplazadas} ubicación(es) que tenían otras propuestas (${perdedorasResumen.join(', ')}), desplazándolas.`
+              : ctx.origen === 'bloqueo'
+              ? `El bloqueo de circuito tomó ${totalDesplazadas} ubicación(es) que tenían otras propuestas (${perdedorasResumen.join(', ')}), desplazándolas.`
               : `El pase a ventas tomó ${totalDesplazadas} ubicación(es) que tenían otras propuestas (${perdedorasResumen.join(', ')}), desplazándolas.`,
           }),
         },
       });
     } catch { /* noop */ }
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// BLOQUEO DE CIRCUITO (feature Tráfico, 2026-11).
+//
+// Vuelve EXCLUSIVAS las reservas de un circuito (solicitudCaras) de una propuesta:
+// las pasa de tentativas ('Reservado'/'Bonificado') a bloqueadas ('Reservado
+// Bloqueado'/'Bonificado Bloqueado') — que OCUPAN como un vendido pero NO son una
+// venta — y le "roba" a las otras propuestas lo que compartían en multireserva
+// (mismo desalojo que el pase a ventas). Reversible: al desbloquear regresan a
+// tentativas y vuelve la multireserva. Al pase a ventas la bloqueada se convierte
+// sola en Vendido (ver venderReservasPropuestaConGuardian). SOLO Tráfico puede
+// gestionarlo — el gate de rol va en el controlador.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export async function bloquearCircuitoPropuesta(
+  solicitudCaraId: number,
+  ctx: { usuarioNombre?: string; usuarioId?: number } = {},
+): Promise<{ bloqueadas: number; desplazadas: DesplazadaInfo[]; idquote: string | null }> {
+  const res = await defaultPrisma.$transaction(async (tx) => {
+    const cara = await tx.solicitudCaras.findUnique({
+      where: { id: solicitudCaraId },
+      select: { id: true, idquote: true, inicio_periodo: true, fin_periodo: true },
+    });
+    if (!cara || !cara.idquote) throw new Error('CARA_NO_ENCONTRADA');
+
+    // Solo las reservas TENTATIVAS vigentes del circuito pasan a bloqueadas.
+    const reservas = await tx.reservas.findMany({
+      where: { solicitudCaras_id: solicitudCaraId, deleted_at: null, estatus: { in: [...ESTATUS_TENTATIVO] } },
+      select: { id: true, inventario_id: true, estatus: true },
+    });
+    if (reservas.length === 0) {
+      return { bloqueadas: 0, desplazadas: [] as DesplazadaInfo[], idquote: cara.idquote };
+    }
+
+    // Lock de los espacios (ORDER BY id = deadlock-safe) antes de robar/voltear.
+    const espacios = [...new Set(reservas.map((r) => Number(r.inventario_id)).filter((n) => !Number.isNaN(n)))].sort((a, b) => a - b);
+    if (espacios.length > 0) {
+      const ph = espacios.map(() => '?').join(',');
+      await tx.$executeRawUnsafe(`SELECT id FROM espacio_inventario WHERE id IN (${ph}) ORDER BY id FOR UPDATE`, ...espacios);
+    }
+
+    // Robar: desaloja (soft-delete) las tentativas de OTRAS propuestas sobre estas
+    // piezas tradicionales en el período (mismo motor que el pase a ventas).
+    const desplazadas = cara.inicio_periodo && cara.fin_periodo
+      ? await desplazarTentativasEnEspacios(tx, espacios, cara.inicio_periodo, cara.fin_periodo, String(cara.idquote))
+      : [];
+
+    // Voltear las propias a su variante bloqueada.
+    const toBloq: number[] = [];
+    const toBloqBon: number[] = [];
+    for (const r of reservas) {
+      if (r.estatus === 'Bonificado') toBloqBon.push(r.id);
+      else toBloq.push(r.id);
+    }
+    if (toBloq.length) await tx.reservas.updateMany({ where: { id: { in: toBloq } }, data: { estatus: 'Reservado Bloqueado' } });
+    if (toBloqBon.length) await tx.reservas.updateMany({ where: { id: { in: toBloqBon } }, data: { estatus: 'Bonificado Bloqueado' } });
+
+    return { bloqueadas: reservas.length, desplazadas, idquote: cara.idquote };
+  });
+
+  // Fuera de la tx (fail-soft): aviso a desplazados, historial y refresco en vivo.
+  if (res.desplazadas.length > 0) {
+    try {
+      await notificarReservasDesplazadas(res.desplazadas, {
+        usuarioNombre: ctx.usuarioNombre,
+        usuarioId: ctx.usuarioId,
+        campanaId: res.idquote ? parseInt(res.idquote) : undefined,
+        origen: 'bloqueo',
+      });
+    } catch (e) {
+      console.error('[bloqueo-circuito] error notificando desplazadas', e);
+    }
+  }
+  if (res.idquote && res.bloqueadas > 0) {
+    try {
+      await defaultPrisma.historial.create({
+        data: {
+          tipo: 'Propuesta',
+          ref_id: parseInt(res.idquote),
+          accion: 'Circuito bloqueado',
+          fecha_hora: new Date(),
+          detalles: JSON.stringify({
+            usuario: ctx.usuarioNombre,
+            solicitud_cara_id: solicitudCaraId,
+            reservas_bloqueadas: res.bloqueadas,
+            desplazadas: res.desplazadas.length,
+            motivo: `Se bloqueó el circuito (apartado exclusivo): ${res.bloqueadas} reserva(s)` +
+              (res.desplazadas.length ? `, desplazando ${res.desplazadas.length} de otras propuestas.` : '.'),
+          }),
+        },
+      });
+    } catch { /* noop */ }
+    try { emitToPropuesta(parseInt(res.idquote), SOCKET_EVENTS.RESERVA_CREADA, { propuestaId: parseInt(res.idquote) }); } catch { /* noop */ }
+  }
+  return res;
+}
+
+export async function desbloquearCircuitoPropuesta(
+  solicitudCaraId: number,
+  ctx: { usuarioNombre?: string; usuarioId?: number } = {},
+): Promise<{ desbloqueadas: number; idquote: string | null }> {
+  const cara = await defaultPrisma.solicitudCaras.findUnique({
+    where: { id: solicitudCaraId },
+    select: { idquote: true },
+  });
+  const reservas = await defaultPrisma.reservas.findMany({
+    where: { solicitudCaras_id: solicitudCaraId, deleted_at: null, estatus: { in: [...ESTATUS_BLOQUEADO] } },
+    select: { id: true, estatus: true },
+  });
+  if (reservas.length === 0) return { desbloqueadas: 0, idquote: cara?.idquote ?? null };
+
+  const toRes: number[] = [];
+  const toBon: number[] = [];
+  for (const r of reservas) {
+    if (r.estatus === 'Bonificado Bloqueado') toBon.push(r.id);
+    else toRes.push(r.id);
+  }
+  if (toRes.length) await defaultPrisma.reservas.updateMany({ where: { id: { in: toRes } }, data: { estatus: 'Reservado' } });
+  if (toBon.length) await defaultPrisma.reservas.updateMany({ where: { id: { in: toBon } }, data: { estatus: 'Bonificado' } });
+
+  if (cara?.idquote) {
+    try {
+      await defaultPrisma.historial.create({
+        data: {
+          tipo: 'Propuesta',
+          ref_id: parseInt(cara.idquote),
+          accion: 'Circuito desbloqueado',
+          fecha_hora: new Date(),
+          detalles: JSON.stringify({
+            usuario: ctx.usuarioNombre,
+            solicitud_cara_id: solicitudCaraId,
+            reservas_desbloqueadas: reservas.length,
+            motivo: `Se quitó el bloqueo del circuito: ${reservas.length} reserva(s) regresan a multireserva.`,
+          }),
+        },
+      });
+    } catch { /* noop */ }
+    try { emitToPropuesta(parseInt(cara.idquote), SOCKET_EVENTS.RESERVA_CREADA, { propuestaId: parseInt(cara.idquote) }); } catch { /* noop */ }
+  }
+  return { desbloqueadas: reservas.length, idquote: cara?.idquote ?? null };
 }

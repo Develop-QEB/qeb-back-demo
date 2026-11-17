@@ -27,6 +27,9 @@ export interface CaraData {
   costo: number;
   tarifa_publica?: number;
   articulo?: string | null;
+  // Compañía SAP del origen (solicitud.sap_database). 'UDC' activa el tabulador
+  // propio de Dirección UDC; ausente/CIMU/TRADE usa los criterios normales.
+  sap_database?: string | null;
 }
 
 export interface EstadoAutorizacionResult {
@@ -135,88 +138,6 @@ async function getGerenteComercialParaSolicitud(
 }
 
 /**
- * Espejo de getGerenteComercialParaSolicitud pero para la dimensión DCM.
- * Busca al Gerente Comercial Aeropuerto del asesor:
- *   1. En equipos con proposito='filtro_autorizacion' del asesor (patron
- *      simetrico con DG). Si un asesor Aeropuerto lo tiene alli, se usa.
- *   2. Fallback global: si en el equipo del asesor no hay GC Aeropuerto,
- *      se busca UN unico usuario activo con rol GC Aeropuerto en toda la
- *      empresa. Razon: DCM en QEB tiene un solo GC Aeropuerto para todos
- *      los asesores, no uno por equipo. Feedback 2026-09-03 (Jos, caso
- *      Aldo/prop 80867): asesores no-Aeropuerto que generan caras con
- *      dcm=pendiente deben pasar por el mismo filtro Aeropuerto en vez
- *      de irse directo a Direccion Comercial.
- *   3. Si tampoco existe en toda la empresa, null → fallback a Autorización
- *      DCM directo (comportamiento historico).
- */
-async function getGerenteComercialDcmParaSolicitud(
-  solicitudId: number
-): Promise<{ id: number; nombre: string } | null> {
-  const sol = await prisma.solicitud.findFirst({
-    where: { id: solicitudId, deleted_at: null },
-    select: { asesor: true, usuario_id: true, nombre_usuario: true },
-  });
-  if (!sol) return null;
-
-  let asesorId: number | null = null;
-  const asesorNombre = (sol.asesor || '').trim();
-  if (asesorNombre) {
-    const u = await prisma.usuario.findFirst({
-      where: { deleted_at: null, nombre: { equals: asesorNombre } },
-      select: { id: true },
-    });
-    if (u) asesorId = u.id;
-  }
-  if (!asesorId && sol.usuario_id) {
-    asesorId = sol.usuario_id;
-  }
-
-  // 1. Buscar en el equipo del asesor (patron simetrico con DG).
-  if (asesorId) {
-    const equiposDelAsesor = await prisma.usuario_equipo.findMany({
-      where: {
-        usuario_id: asesorId,
-        equipo: { deleted_at: null, proposito: 'filtro_autorizacion' },
-      },
-      select: { equipo_id: true },
-    });
-    for (const eq of equiposDelAsesor) {
-      const gerenteMembership = await prisma.usuario_equipo.findFirst({
-        where: {
-          equipo_id: eq.equipo_id,
-          usuario: {
-            deleted_at: null,
-            user_role: { in: GERENTE_COMERCIAL_DCM_ROLES },
-          },
-        },
-        include: {
-          usuario: { select: { id: true, nombre: true, user_role: true } },
-        },
-      });
-      if (gerenteMembership?.usuario) {
-        return { id: gerenteMembership.usuario.id, nombre: gerenteMembership.usuario.nombre };
-      }
-    }
-  }
-
-  // 2. Fallback global: DCM en QEB tiene UN solo GC Aeropuerto para toda
-  //    la empresa. Si no esta en el equipo del asesor, lo buscamos por rol
-  //    globalmente. Si hay mas de uno, se usa el primero (id asc) — improbable
-  //    en la practica pero deterministico.
-  const gcAeropuertoGlobal = await prisma.usuario.findFirst({
-    where: {
-      deleted_at: null,
-      user_role: { in: GERENTE_COMERCIAL_DCM_ROLES },
-    },
-    orderBy: { id: 'asc' },
-    select: { id: true, nombre: true },
-  });
-  if (gcAeropuertoGlobal) return gcAeropuertoGlobal;
-
-  return null;
-}
-
-/**
  * Normaliza el nombre de la plaza para buscar en criterios
  * Para Ciudad de México usa el estado (porque las ciudades son alcaldías)
  * Para las demás plazas usa la ciudad directamente
@@ -320,6 +241,130 @@ function normalizarTipo(tipo: string | null | undefined): string {
   return 'Tradicional';
 }
 
+// ── Tabulador Dirección UDC (oct-2026) ──────────────────────────────────────
+// Las ventas de la compañía UDC (solicitud.sap_database='UDC') tienen su PROPIO
+// tabulador: filas de criterios_autorizacion con sap_database='UDC' (y
+// tipo/plaza='TODAS', solo bandas de TARIFA — por eso son invisibles para el
+// lookup normal, que filtra tipo exacto). Regla:
+//   - formato CON fila UDC  → tarifa <= tarifa_max_dg → Pend. DG;
+//                             en [tarifa_min_dcm, tarifa_max_dcm] → Pend. DCM (DAE).
+//   - formato SIN fila UDC  → auto-aprobado (regla junta 2026-09-04: el resto
+//                             de UDC —pantallas del aeropuerto— no se autoriza).
+// El tabulador CIMU/TRADE (filas con sap_database NULL) NO aplica a UDC y viceversa.
+
+// La columna sap_database puede no existir aún en la BD del entorno (se agrega
+// por script). Sin columna → comportamiento previo (UDC todo auto-aprobado).
+let _criteriosUdcDisponible: boolean | null = null;
+async function criteriosUdcDisponible(): Promise<boolean> {
+  if (_criteriosUdcDisponible !== null) return _criteriosUdcDisponible;
+  try {
+    const cols = await prisma.$queryRawUnsafe<unknown[]>(
+      `SHOW COLUMNS FROM criterios_autorizacion LIKE 'sap_database'`
+    );
+    _criteriosUdcDisponible = cols.length > 0;
+  } catch {
+    _criteriosUdcDisponible = false;
+  }
+  return _criteriosUdcDisponible;
+}
+
+interface CriterioUdcRow {
+  tarifa_max_dg: unknown;
+  tarifa_min_dcm: unknown;
+  tarifa_max_dcm: unknown;
+}
+
+async function buscarCriterioUDC(formatoNorm: string): Promise<CriterioUdcRow | null> {
+  const buscar = async (f: string): Promise<CriterioUdcRow | null> => {
+    const rows = await prisma.$queryRawUnsafe<CriterioUdcRow[]>(
+      `SELECT tarifa_max_dg, tarifa_min_dcm, tarifa_max_dcm
+       FROM criterios_autorizacion
+       WHERE sap_database = 'UDC' AND activo = 1 AND formato = ?
+       LIMIT 1`,
+      f
+    );
+    return rows[0] || null;
+  };
+  let criterio = await buscar(formatoNorm);
+  if (!criterio) {
+    const generico = getFormatoGenerico(formatoNorm);
+    if (generico) criterio = await buscar(generico);
+  }
+  return criterio;
+}
+
+async function evaluarTabuladorUDC(cara: CaraData): Promise<EstadoAutorizacionResult> {
+  const totalCaras = cara.caras + (Number(cara.bonificacion) || 0);
+  const tarifaEfectiva = totalCaras > 0 ? cara.costo / totalCaras : 0;
+  const aprobado: EstadoAutorizacionResult = {
+    autorizacion_dg: 'aprobado',
+    autorizacion_dcm: 'aprobado',
+    tarifa_efectiva: tarifaEfectiva,
+    total_caras: totalCaras,
+  };
+  if (!(await criteriosUdcDisponible())) return aprobado;
+
+  // Normalizar como el motor normal; si no resuelve, usar el formato tal cual
+  // (las filas UDC usan los mismos nombres por-sitio y el collation es ci).
+  const formatoNorm = normalizarFormato(cara.formato) || (cara.formato || '').trim();
+  if (!formatoNorm) return aprobado;
+  const criterio = await buscarCriterioUDC(formatoNorm);
+  if (!criterio) {
+    console.log(`[evaluarTabuladorUDC] "${formatoNorm}" sin fila UDC → auto-aprobado (regla UDC)`);
+    return aprobado;
+  }
+
+  const maxDg = criterio.tarifa_max_dg != null ? Number(criterio.tarifa_max_dg) : null;
+  const minDcm = criterio.tarifa_min_dcm != null ? Number(criterio.tarifa_min_dcm) : null;
+  const maxDcm = criterio.tarifa_max_dcm != null ? Number(criterio.tarifa_max_dcm) : null;
+  console.log('[evaluarTabuladorUDC]', { formatoNorm, tarifaEfectiva, totalCaras, maxDg, minDcm, maxDcm });
+
+  if (maxDg !== null && tarifaEfectiva <= maxDg) {
+    return {
+      autorizacion_dg: 'pendiente',
+      autorizacion_dcm: 'aprobado',
+      motivo_dg: `UDC: tarifa $${tarifaEfectiva.toFixed(2)} <= $${maxDg} (tabulador Dirección UDC)`,
+      tarifa_efectiva: tarifaEfectiva,
+      total_caras: totalCaras,
+    };
+  }
+  // Banda DAE contigua a la DG: piso EXCLUSIVO en tarifa_max_dg, no >= tarifa_min_dcm.
+  // La tarifa efectiva (costo/caras) puede ser fraccionaria y caía en el hueco
+  // entre max_dg y min_dcm (QA: 2 caras × $30,001 = $15,000.50 → salía aprobado).
+  // Si la fila no trae banda DG, se usa min_dcm inclusivo como antes.
+  if (maxDcm !== null && tarifaEfectiva <= maxDcm) {
+    const enBandaDae = maxDg !== null
+      ? tarifaEfectiva > maxDg
+      : (minDcm !== null && tarifaEfectiva >= minDcm);
+    if (enBandaDae) {
+      return {
+        autorizacion_dg: 'aprobado',
+        autorizacion_dcm: 'pendiente',
+        motivo_dcm: `UDC: tarifa $${tarifaEfectiva.toFixed(2)} en banda DAE (>$${maxDg ?? minDcm} a $${maxDcm}) (tabulador Dirección UDC)`,
+        tarifa_efectiva: tarifaEfectiva,
+        total_caras: totalCaras,
+      };
+    }
+  }
+  return aprobado;
+}
+
+// sap_database del ORIGEN de una propuesta (solicitud.sap_database). Para que
+// los controllers de propuestas/campañas se lo pasen a calcularEstadoAutorizacion
+// sin cargar la solicitud completa.
+export async function getSapDatabaseDePropuesta(propuestaId: number): Promise<string | null> {
+  if (!Number.isFinite(propuestaId) || propuestaId <= 0) return null;
+  try {
+    const rows = await prisma.$queryRawUnsafe<{ sap_database: string | null }[]>(
+      `SELECT s.sap_database FROM propuesta p INNER JOIN solicitud s ON s.id = p.solicitud_id WHERE p.id = ? LIMIT 1`,
+      propuestaId
+    );
+    return rows[0]?.sap_database ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Calcula el estado de autorización de una cara
  * Ahora retorna dos estados independientes: autorizacion_dg y autorizacion_dcm
@@ -342,6 +387,24 @@ export async function calcularEstadoAutorizacion(cara: CaraData, userId?: number
     if (artUpperBf.startsWith('BF') || artUpperBf.startsWith('CF')) {
       return { autorizacion_dg: 'aprobado', autorizacion_dcm: 'aprobado' };
     }
+  }
+
+  // UDC: el inventario de UDC (pantallas del aeropuerto) NO va a autorización
+  // (petición Jos 2026-10: "quitar autorizaciones de inventario de UDC; los
+  // tabuladores solo aplican a gran formato"). Como el gran formato ya NO se
+  // vende dentro de UDC (se vende por CIMU/TRADE, donde su tabulador normal sí
+  // aplica), toda venta UDC = solo pantallas → auto-aprobada. Esto revierte al
+  // comportamiento de la junta 2026-09-04. La infra del tabulador UDC
+  // (evaluarTabuladorUDC / filas criterios_autorizacion sap_database='UDC' /
+  // ruteo DCA) queda INERTE por si Dirección lo reactiva, pero ya no se invoca.
+  if ((cara.sap_database || '').toUpperCase() === 'UDC') {
+    const totalCarasUdc = cara.caras + (Number(cara.bonificacion) || 0);
+    return {
+      autorizacion_dg: 'aprobado',
+      autorizacion_dcm: 'aprobado',
+      tarifa_efectiva: totalCarasUdc > 0 ? cara.costo / totalCarasUdc : 0,
+      total_caras: totalCarasUdc,
+    };
   }
 
   // Artículos de impresión (IM): NUNCA van a autorización (siempre auto-aprobados,
@@ -807,6 +870,47 @@ export async function crearTareasAutorizacion(
   origen: 'solicitud' | 'propuesta' | 'campana' = 'solicitud',
   campaniaId?: number
 ): Promise<void> {
+  // UDC: desde oct-2026 Dirección UDC SÍ tiene tabulador (filas sap_database='UDC'
+  // en criterios_autorizacion). Las caras pendientes cuyo formato está en ese
+  // tabulador siguen el flujo normal de tareas; el RESTO de UDC (pantallas del
+  // aeropuerto, formatos sin fila) conserva la regla de la junta 2026-09-04:
+  // se auto-aprueba y no genera tarea.
+  const solUDC = await prisma.solicitud.findUnique({
+    where: { id: solicitudId },
+    select: { sap_database: true },
+  });
+  const esVentaUDC = (solUDC?.sap_database || '').toUpperCase() === 'UDC';
+  if (esVentaUDC) {
+    const idsPendUDC = [...new Set([...pendientesDg, ...pendientesDcm])]
+      .filter((n) => Number.isFinite(n));
+    const conTabulador = new Set<number>();
+    if (idsPendUDC.length > 0 && (await criteriosUdcDisponible())) {
+      const carasPendUDC = await prisma.solicitudCaras.findMany({
+        where: { id: { in: idsPendUDC } },
+        select: { id: true, formato: true },
+      });
+      for (const cp of carasPendUDC) {
+        const fnorm = normalizarFormato(cp.formato) || (cp.formato || '').trim();
+        if (fnorm && (await buscarCriterioUDC(fnorm))) conTabulador.add(cp.id);
+      }
+    }
+    const idsAAprobar = idsPendUDC.filter((i) => !conTabulador.has(i));
+    if (idsAAprobar.length > 0) {
+      await prisma.solicitudCaras.updateMany({
+        where: { id: { in: idsAAprobar } },
+        data: { autorizacion_dg: 'aprobado', autorizacion_dcm: 'aprobado' },
+      });
+    }
+    if (conTabulador.size === 0) {
+      console.log(`[crearTareasAutorizacion] UDC → sin tabulador aplicable; ${idsAAprobar.length} cara(s) auto-aprobadas`);
+      return;
+    }
+    // Continuar el flujo normal SOLO con las caras del tabulador UDC.
+    pendientesDg = pendientesDg.filter((i) => conTabulador.has(i));
+    pendientesDcm = pendientesDcm.filter((i) => conTabulador.has(i));
+    console.log(`[crearTareasAutorizacion] UDC → tabulador Dirección: ${conTabulador.size} cara(s) a tareas (DG=${pendientesDg.length}, DCM=${pendientesDcm.length}); ${idsAAprobar.length} auto-aprobadas`);
+  }
+
   console.log('[crearTareasAutorizacion] Iniciando con:', {
     solicitudId,
     propuestaId,
@@ -884,21 +988,33 @@ export async function crearTareasAutorizacion(
     select: { id: true, nombre: true, correo_electronico: true }
   });
 
+  // DCM de UDC (aeropuerto): la "Dirección Comercial de Aeropuerto" (Marcos
+  // Barba, puesto/user_role 'Director Comercial Aeropuerto') ocupa el slot DCM
+  // SOLO para ventas UDC. El 'Director Comercial' normal (Rodrigo Margain) NO
+  // matchea ese puesto, así que se busca aparte y se usa solo si esVentaUDC.
+  const usuariosDcmUDC = esVentaUDC
+    ? await prisma.usuario.findMany({
+        where: {
+          deleted_at: null,
+          OR: [
+            { puesto: 'Director Comercial Aeropuerto' },
+            { user_role: 'Director Comercial Aeropuerto' },
+          ],
+        },
+        select: { id: true, nombre: true, correo_electronico: true },
+      })
+    : [];
+
   // Gerente Comercial del asesor de la solicitud — filtro previo a DG.
   // Feedback 2026-07-17: cada asesor está en un equipo cuyo líder es su
   // Gerente Comercial (Vía Pública o Plazas). El Filtro Autorización DG va
   // a ESE Gerente específico según quién es el asesor.
-  // Feedback 2026-08-15: espejo para DCM. Si el asesor tiene GC Aeropuerto
-  // en su equipo, la tarea Filtro Autorización DCM va a ese GC (misma
-  // mecánica que DG).
   const gerenteComercial = await getGerenteComercialParaSolicitud(solicitudId);
-  const gerenteComercialDcm = await getGerenteComercialDcmParaSolicitud(solicitudId);
 
   console.log('[crearTareasAutorizacion] Usuarios encontrados:', {
     usuariosDg,
     usuariosDcm,
     gerenteComercial,
-    gerenteComercialDcm,
   });
 
   const fechaFin = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
@@ -922,9 +1038,10 @@ export async function crearTareasAutorizacion(
 
   // Consideramos "existe tarea DG" si ya hay Filtro Autorización DG (paso previo)
   // O Autorización DG (Director General final). Ambas son el flujo DG.
-  // Igual criterio para DCM: Filtro Autorización DCM O Autorización DCM.
+  // DCM ya no tiene filtro intermedio (feedback Jos 2026-11-05): solo
+  // 'Autorización DCM' directa.
   const existeTareaDg = tareasExistentes.some(t => t.tipo === 'Autorización DG' || t.tipo === 'Filtro Autorización DG');
-  const existeTareaDcm = tareasExistentes.some(t => t.tipo === 'Autorización DCM' || t.tipo === 'Filtro Autorización DCM');
+  const existeTareaDcm = tareasExistentes.some(t => t.tipo === 'Autorización DCM');
 
   // Pre-calcular escalación DG+DCM → DG ANTES de la transacción
   const carasEscaladasDcmADg: number[] = [];
@@ -1016,10 +1133,18 @@ export async function crearTareasAutorizacion(
     // "Rechazar como Corrección" (crea tarea Corrección al asesor).
     // Fallback: si el asesor no tiene Gerente Comercial asignado (matriz de
     // equipos incompleta), va directo al DG (mantiene compatibilidad).
+    //
+    // Feedback 2026-11-10 (Jos): desactivamos el Filtro DG también —
+    // temporalmente las caras dg=pendiente van directo a Autorización DG
+    // (comportamiento pre-filtro). Mismo patrón que FILTRO_DCM_HABILITADO:
+    // todo el código del filtro (crearAutorizacionFiltroDg, aprobar/rechazar
+    // filtro, resolverFiltroDg, etc.) queda intacto para reactivar sin
+    // re-hacer nada. Al poner esto en true, el flujo vuelve a 2 pasos.
+    const FILTRO_DG_HABILITADO = false;
     let tareaDgId: number | null = null;
     let tareaDgTipo: 'Filtro Autorización DG' | 'Autorización DG' = 'Autorización DG';
     if (pendientesDg.length > 0 && !existeTareaDg) {
-      const usarFiltro = gerenteComercial !== null;
+      const usarFiltro = FILTRO_DG_HABILITADO && gerenteComercial !== null;
       const asignados = usarFiltro ? [gerenteComercial!] : usuariosDg;
       if (asignados.length > 0) {
         tareaDgTipo = usarFiltro ? 'Filtro Autorización DG' : 'Autorización DG';
@@ -1050,23 +1175,20 @@ export async function crearTareasAutorizacion(
       }
     }
 
-    // 4. Tarea DCM — feedback 2026-08-15: espejo del flujo DG. Si el asesor
-    // tiene GC DCM (Aeropuerto) en su equipo, se crea Filtro Autorización DCM
-    // al GC (paso previo). Si no hay GC DCM, va directo a Autorización DCM
-    // (fallback = comportamiento actual mientras la matriz se actualiza).
+    // 4. Tarea DCM — feedback Jos 2026-11-05: el "Filtro DCM con gerentes"
+    // ya no se contempla. Todas las caras dcm=pendiente van directo a
+    // 'Autorización DCM' (Rodrigo Margain, o Marcos en UDC). El flujo
+    // intermedio por GC fue eliminado (antes estaba bajo flag false).
     let tareaDcmId: number | null = null;
-    let tareaDcmTipo: 'Filtro Autorización DCM' | 'Autorización DCM' = 'Autorización DCM';
+    const tareaDcmTipo: 'Autorización DCM' = 'Autorización DCM';
     if (pendientesDcm.length > 0 && !existeTareaDcm) {
-      const usarFiltroDcm = gerenteComercialDcm !== null;
-      const asignadosDcm = usarFiltroDcm ? [gerenteComercialDcm!] : usuariosDcm;
+      // UDC: la autorización DCM va a la Dirección Comercial de Aeropuerto (Marcos).
+      // Si no hay ese usuario en el entorno, fallback al DCM normal (Rodrigo) para
+      // no perder la tarea.
+      const asignadosDcm = esVentaUDC && usuariosDcmUDC.length > 0 ? usuariosDcmUDC : usuariosDcm;
       if (asignadosDcm.length > 0) {
-        tareaDcmTipo = usarFiltroDcm ? 'Filtro Autorización DCM' : 'Autorización DCM';
-        const descDcm = usarFiltroDcm
-          ? `Revisar ${pendientesDcm.length} circuito(s) de la ${etiquetaOrigen} #${idOrigen} antes de enviar a Dirección Comercial.`
-          : `Se requiere autorización de Dirección Comercial para ${pendientesDcm.length} circuito(s) de la ${etiquetaOrigen} #${idOrigen}`;
-        const tituloDcm = usarFiltroDcm
-          ? `Filtro autorización DCM - ${etiquetaOrigen} #${idOrigen}`
-          : `Autorización requerida - ${etiquetaOrigen} #${idOrigen}`;
+        const descDcm = `Se requiere autorización de Dirección Comercial para ${pendientesDcm.length} circuito(s) de la ${etiquetaOrigen} #${idOrigen}`;
+        const tituloDcm = `Autorización requerida - ${etiquetaOrigen} #${idOrigen}`;
         const tareaDcm = await tx.tareas.create({
           data: {
             tipo: tareaDcmTipo,
@@ -1285,34 +1407,32 @@ export async function aprobarCaras(
         solicitudId: propuesta.solicitud_id
       });
 
-      // Además del asesor/creador, notificar al Gerente Comercial que filtró.
-      // Feedback 2026-07-17: aplicaba solo a DG.
-      // Feedback 2026-08-15: espejo para DCM — si hay GC Aeropuerto que
-      // filtro la solicitud, tambien recibe la notificacion del desenlace.
-      const gerente = tipoAutorizacion === 'dg'
-        ? await getGerenteComercialParaSolicitud(propuesta.solicitud_id)
-        : await getGerenteComercialDcmParaSolicitud(propuesta.solicitud_id);
-      if (gerente && gerente.id !== destinatarioId) {
-        const dirLabel = tipoAutorizacion === 'dg' ? 'Dirección General' : 'Dirección Comercial';
-        const notifGerente = await prisma.tareas.create({
-          data: {
-            tipo: `Aprobación ${tipoAutorizacion.toUpperCase()}`,
-            titulo: `${etiquetaOrigen} #${idOrigen} - Aprobación ${tipoAutorizacion.toUpperCase()}`,
-            descripcion: `${result.count} circuito(s) que enviaste a ${dirLabel} fueron aprobados por ${aprobadorNombre}.`,
-            estatus: 'Pendiente',
-            id_responsable: gerente.id,
-            responsable: gerente.nombre,
-            id_solicitud: propuesta.solicitud_id.toString(),
-            id_propuesta: propuestaId,
-            campania_id: tareaOriginal?.campania_id || null,
-            contenido: origen,
-            id_asignado: gerente.id.toString(),
-            asignado: gerente.nombre,
-            fecha_inicio: new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' })),
-            fecha_fin: (() => { const d = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' })); d.setDate(d.getDate() + 7); return d; })(),
-          }
-        });
-        emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, { tareaId: notifGerente.id, tipo: `Aprobación ${tipoAutorizacion.toUpperCase()}` });
+      // Además del asesor/creador, notificar al Gerente Comercial que filtró
+      // (solo para DG — DCM ya no tiene filtro intermedio con gerentes,
+      // feedback Jos 2026-11-05).
+      if (tipoAutorizacion === 'dg') {
+        const gerente = await getGerenteComercialParaSolicitud(propuesta.solicitud_id);
+        if (gerente && gerente.id !== destinatarioId) {
+          const notifGerente = await prisma.tareas.create({
+            data: {
+              tipo: `Aprobación ${tipoAutorizacion.toUpperCase()}`,
+              titulo: `${etiquetaOrigen} #${idOrigen} - Aprobación ${tipoAutorizacion.toUpperCase()}`,
+              descripcion: `${result.count} circuito(s) que enviaste a Dirección General fueron aprobados por ${aprobadorNombre}.`,
+              estatus: 'Pendiente',
+              id_responsable: gerente.id,
+              responsable: gerente.nombre,
+              id_solicitud: propuesta.solicitud_id.toString(),
+              id_propuesta: propuestaId,
+              campania_id: tareaOriginal?.campania_id || null,
+              contenido: origen,
+              id_asignado: gerente.id.toString(),
+              asignado: gerente.nombre,
+              fecha_inicio: new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' })),
+              fecha_fin: (() => { const d = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' })); d.setDate(d.getDate() + 7); return d; })(),
+            }
+          });
+          emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, { tareaId: notifGerente.id, tipo: `Aprobación ${tipoAutorizacion.toUpperCase()}` });
+        }
       }
     }
   }
@@ -1428,21 +1548,17 @@ export async function rechazarSolicitud(
       solicitudId
     });
 
-    // Además del asesor/creador, notificar al Gerente Comercial que filtró.
-    // Feedback 2026-07-17: aplicaba solo a DG.
-    // Feedback 2026-08-15: espejo para DCM — el GC Aeropuerto también
-    // recibe el rechazo si fue quien filtro.
-    const gerenteR = tipoAutorizacion === 'dg'
-      ? await getGerenteComercialParaSolicitud(solicitudId)
-      : await getGerenteComercialDcmParaSolicitud(solicitudId);
-    if (gerenteR && gerenteR.id !== destinatarioId) {
-      const dirLabelR = tipoAutorizacion === 'dg' ? 'Dirección General' : 'Dirección Comercial';
-      {
+    // Además del asesor/creador, notificar al Gerente Comercial que filtró
+    // (solo para DG — DCM ya no tiene filtro intermedio con gerentes,
+    // feedback Jos 2026-11-05).
+    if (tipoAutorizacion === 'dg') {
+      const gerenteR = await getGerenteComercialParaSolicitud(solicitudId);
+      if (gerenteR && gerenteR.id !== destinatarioId) {
         const notifGerente = await prisma.tareas.create({
           data: {
             tipo: `Rechazo ${tipoAutorizacion.toUpperCase()}`,
             titulo: `${etiquetaOrigen} #${idOrigen} - Rechazo ${tipoAutorizacion.toUpperCase()}`,
-            descripcion: `La ${etiquetaOrigen.toLowerCase()} que enviaste a ${dirLabelR} fue rechazada por ${rechazadorNombre}. Motivo: ${comentario}`,
+            descripcion: `La ${etiquetaOrigen.toLowerCase()} que enviaste a Dirección General fue rechazada por ${rechazadorNombre}. Motivo: ${comentario}`,
             estatus: 'Pendiente',
             id_responsable: gerenteR.id,
             responsable: gerenteR.nombre,
@@ -1508,6 +1624,19 @@ export async function aprobarFiltroDg(
 
   const comentarioLimpio = (comentario || '').trim();
 
+  // La descripción del filtro dice "Revisar N circuito(s) ... antes de
+  // enviar a Dirección General" y aquí ya está CON Dirección General.
+  // Feedback 2026-09-17 (Jos).
+  const origenFiltro = filtro.contenido || 'solicitud';
+  const etiquetaFiltro = origenFiltro === 'campana' ? 'Campaña' : origenFiltro === 'propuesta' ? 'Propuesta' : 'Solicitud';
+  const idOrigenFiltro = filtro.campania_id
+    || (filtro.id_propuesta ? parseInt(filtro.id_propuesta) : 0)
+    || (filtro.id_solicitud ? parseInt(filtro.id_solicitud) : 0);
+  const circuitosFiltro = Number(/(\d+)\s*circuito/i.exec(filtro.descripcion || '')?.[1]) || 0;
+  const descripcionDg = circuitosFiltro > 0 && idOrigenFiltro
+    ? `Se requiere autorización de Dirección General para ${circuitosFiltro} circuito(s) de la ${etiquetaFiltro} #${idOrigenFiltro}`
+    : 'Se requiere autorización de Dirección General';
+
   const result = await prisma.$transaction(async (tx) => {
     await tx.tareas.update({
       where: { id: tareaFiltroId },
@@ -1517,7 +1646,7 @@ export async function aprobarFiltroDg(
       data: {
         tipo: 'Autorización DG',
         titulo: filtro.titulo?.replace('Filtro autorización DG', 'Autorización requerida') || 'Autorización requerida',
-        descripcion: filtro.descripcion || 'Se requiere autorización de Dirección General',
+        descripcion: descripcionDg,
         estatus: 'Pendiente',
         id_responsable: filtro.id_responsable,
         responsable: filtro.responsable,
@@ -1589,244 +1718,6 @@ export async function aprobarFiltroDg(
   return result;
 }
 
-/**
- * Filtro DCM — espejo de aprobarFiltroDg. El Gerente Comercial Aeropuerto
- * aprueba y pasa a DCM. Cierra la tarea Filtro Autorización DCM y crea la
- * Autorización DCM real asignada al Director Comercial. Comentario opcional
- * genera tarea 'Notificación' al asesor. Feedback 2026-08-15.
- */
-export async function aprobarFiltroDcm(
-  tareaFiltroId: number,
-  aprobadorNombre: string,
-  comentario?: string
-): Promise<{ tareaDcmId: number; tareaNotifAsesorId: number | null }> {
-  const filtro = await prisma.tareas.findUnique({ where: { id: tareaFiltroId } });
-  if (!filtro || filtro.tipo !== 'Filtro Autorización DCM') {
-    throw new Error('Tarea de filtro no encontrada');
-  }
-  if (filtro.estatus === 'Atendido' || filtro.estatus === 'Cancelado' || filtro.estatus === 'Rechazado') {
-    throw new Error('La tarea de filtro ya fue procesada');
-  }
-
-  const usuariosDcm = await prisma.usuario.findMany({
-    where: {
-      deleted_at: null,
-      NOT: { user_role: 'Gerente Comercial' },
-      OR: [
-        { puesto: 'DCM' },
-        { puesto: 'Director Comercial' },
-        { puesto: 'Dirección Comercial' },
-        { puesto: 'Direccion Comercial' },
-        { user_role: 'Director Comercial' },
-        { user_role: 'Dirección Comercial' },
-      ],
-    },
-    select: { id: true, nombre: true }
-  });
-  if (usuariosDcm.length === 0) {
-    throw new Error('No hay usuarios Director Comercial configurados');
-  }
-
-  const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
-  const fechaFin = new Date(now.getTime());
-  fechaFin.setDate(fechaFin.getDate() + 7);
-
-  const comentarioLimpio = (comentario || '').trim();
-
-  const result = await prisma.$transaction(async (tx) => {
-    await tx.tareas.update({
-      where: { id: tareaFiltroId },
-      data: { estatus: 'Atendido' },
-    });
-    const tareaDcm = await tx.tareas.create({
-      data: {
-        tipo: 'Autorización DCM',
-        titulo: filtro.titulo?.replace('Filtro autorización DCM', 'Autorización requerida') || 'Autorización requerida',
-        descripcion: filtro.descripcion || 'Se requiere autorización de Dirección Comercial',
-        estatus: 'Pendiente',
-        id_responsable: filtro.id_responsable,
-        responsable: filtro.responsable,
-        id_solicitud: filtro.id_solicitud,
-        id_propuesta: filtro.id_propuesta,
-        campania_id: filtro.campania_id,
-        contenido: filtro.contenido,
-        id_asignado: usuariosDcm.map(u => u.id).join(','),
-        asignado: usuariosDcm.map(u => u.nombre).join(', '),
-        fecha_fin: fechaFin,
-      },
-    });
-
-    let tareaNotifAsesorId: number | null = null;
-    if (comentarioLimpio && filtro.id_responsable) {
-      const origen = filtro.contenido || 'solicitud';
-      const etiquetaOrigen = origen === 'campana' ? 'Campaña' : origen === 'propuesta' ? 'Propuesta' : 'Solicitud';
-      const idOrigenNotif = filtro.campania_id || (filtro.id_propuesta ? parseInt(filtro.id_propuesta) : 0) || (filtro.id_solicitud ? parseInt(filtro.id_solicitud) : 0);
-      const tareaNotif = await tx.tareas.create({
-        data: {
-          tipo: 'Notificación',
-          titulo: `Filtro DCM aprobado con comentario - ${etiquetaOrigen} #${idOrigenNotif}`,
-          descripcion: `${aprobadorNombre} (Gerente Comercial Aeropuerto) aprobó el filtro y envió a Dirección Comercial.\n\nComentario: ${comentarioLimpio}`,
-          estatus: 'Pendiente',
-          id_responsable: filtro.id_responsable,
-          responsable: filtro.responsable,
-          id_solicitud: filtro.id_solicitud,
-          id_propuesta: filtro.id_propuesta,
-          campania_id: filtro.campania_id,
-          contenido: origen,
-          id_asignado: String(filtro.id_responsable),
-          asignado: filtro.responsable,
-          fecha_fin: fechaFin,
-        },
-      });
-      tareaNotifAsesorId = tareaNotif.id;
-    }
-
-    await tx.historial.create({
-      data: {
-        tipo: `autorizacion_solicitud_${filtro.contenido || 'solicitud'}`,
-        ref_id: filtro.campania_id || (filtro.id_propuesta ? parseInt(filtro.id_propuesta) : 0) || (filtro.id_solicitud ? parseInt(filtro.id_solicitud) : 0),
-        accion: `${aprobadorNombre} (Gerente Comercial Aeropuerto) aprobó filtro y envió a Dirección Comercial${comentarioLimpio ? ' (con comentario)' : ''}`,
-        detalles: JSON.stringify({ tareaFiltroId, tareaDcmId: tareaDcm.id, aprobadorNombre, comentario: comentarioLimpio || null, tareaNotifAsesorId }),
-      },
-    });
-    return { tareaDcmId: tareaDcm.id, tareaNotifAsesorId };
-  });
-
-  emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, {
-    tareaId: result.tareaDcmId,
-    tipo: 'Autorización DCM',
-  });
-  emitToAll(SOCKET_EVENTS.TAREA_CREADA, {
-    tareaId: result.tareaDcmId,
-    tipo: 'Autorización DCM',
-  });
-  if (result.tareaNotifAsesorId) {
-    emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, {
-      tareaId: result.tareaNotifAsesorId,
-      tipo: 'Notificación',
-    });
-    emitToAll(SOCKET_EVENTS.TAREA_CREADA, {
-      tareaId: result.tareaNotifAsesorId,
-      tipo: 'Notificación',
-    });
-  }
-
-  return result;
-}
-
-/**
- * Filtro DCM — el Gerente Comercial Aeropuerto rechaza como Corrección.
- * Espejo de rechazarFiltroDgComoCorreccion pero para la dimensión DCM.
- * Cierra la tarea Filtro Autorización DCM, marca caras dcm='correccion',
- * crea tarea Corrección Autorización al asesor. Feedback 2026-08-15.
- */
-export async function rechazarFiltroDcmComoCorreccion(
-  tareaFiltroId: number,
-  rechazadorNombre: string,
-  motivo: string
-): Promise<{ tareaCorreccionId: number; carasCorregidas: number }> {
-  const filtro = await prisma.tareas.findUnique({ where: { id: tareaFiltroId } });
-  if (!filtro || filtro.tipo !== 'Filtro Autorización DCM') {
-    throw new Error('Tarea de filtro no encontrada');
-  }
-  if (filtro.estatus === 'Atendido' || filtro.estatus === 'Cancelado' || filtro.estatus === 'Rechazado') {
-    throw new Error('La tarea de filtro ya fue procesada');
-  }
-  if (!motivo || !motivo.trim()) {
-    throw new Error('Motivo de la corrección requerido');
-  }
-
-  const solId = filtro.id_solicitud ? parseInt(filtro.id_solicitud) : NaN;
-  let creadorId: number | null = null;
-  let creadorNombre: string | null = null;
-  if (!isNaN(solId)) {
-    const sol = await prisma.solicitud.findFirst({
-      where: { id: solId, deleted_at: null },
-      select: { usuario_id: true, nombre_usuario: true, asesor: true },
-    });
-    if (sol) {
-      creadorId = sol.usuario_id ?? null;
-      creadorNombre = sol.nombre_usuario || sol.asesor || null;
-    }
-  }
-  if (!creadorId) {
-    throw new Error('No se pudo determinar el creador de la solicitud para crear la Corrección');
-  }
-
-  const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
-  const fechaFin = new Date(now.getTime());
-  fechaFin.setDate(fechaFin.getDate() + 7);
-
-  const origen = filtro.contenido || 'solicitud';
-  const etiquetaOrigen = origen === 'campana' ? 'Campaña' : origen === 'propuesta' ? 'Propuesta' : 'Solicitud';
-  const idOrigen = filtro.campania_id || (filtro.id_propuesta ? parseInt(filtro.id_propuesta) : 0) || solId;
-
-  const result = await prisma.$transaction(async (tx) => {
-    await tx.tareas.update({
-      where: { id: tareaFiltroId },
-      data: { estatus: 'Rechazado' },
-    });
-
-    let carasCorregidas = 0;
-    if (filtro.id_propuesta) {
-      const upd = await tx.solicitudCaras.updateMany({
-        where: { idquote: filtro.id_propuesta, autorizacion_dcm: 'pendiente' },
-        data: { autorizacion_dcm: 'correccion' },
-      });
-      carasCorregidas = upd.count;
-    } else if (solId && !isNaN(solId)) {
-      const propuestas = await tx.propuesta.findMany({
-        where: { solicitud_id: solId },
-        select: { id: true },
-      });
-      for (const p of propuestas) {
-        const upd = await tx.solicitudCaras.updateMany({
-          where: { idquote: String(p.id), autorizacion_dcm: 'pendiente' },
-          data: { autorizacion_dcm: 'correccion' },
-        });
-        carasCorregidas += upd.count;
-      }
-    }
-
-    const tareaCorreccion = await tx.tareas.create({
-      data: {
-        tipo: 'Corrección Autorización',
-        titulo: `Corrección Autorización DCM - ${etiquetaOrigen} #${idOrigen}`,
-        descripcion: `El Gerente Comercial Aeropuerto (${rechazadorNombre}) devolvió esta ${etiquetaOrigen.toLowerCase()} para corrección antes de enviarla a Dirección Comercial.\n\nMotivo: ${motivo}\n\n${carasCorregidas} circuito(s) en estado de corrección — edita y reenvía a autorización.`,
-        estatus: 'Pendiente',
-        id_responsable: creadorId,
-        responsable: creadorNombre,
-        id_solicitud: filtro.id_solicitud,
-        id_propuesta: filtro.id_propuesta,
-        campania_id: filtro.campania_id,
-        contenido: origen,
-        id_asignado: String(creadorId),
-        asignado: creadorNombre,
-        fecha_fin: fechaFin,
-      },
-    });
-    await tx.historial.create({
-      data: {
-        tipo: `autorizacion_solicitud_${origen}`,
-        ref_id: idOrigen,
-        accion: `${rechazadorNombre} (Gerente Comercial Aeropuerto) devolvió para corrección DCM — ${carasCorregidas} circuito(s) marcados`,
-        detalles: JSON.stringify({ tareaFiltroId, tareaCorreccionId: tareaCorreccion.id, motivo, creadorId, creadorNombre, carasCorregidas, dimension: 'DCM' }),
-      },
-    });
-    return { tareaCorreccionId: tareaCorreccion.id, carasCorregidas };
-  });
-
-  emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, {
-    tareaId: result.tareaCorreccionId,
-    tipo: 'Corrección Autorización',
-  });
-  emitToAll(SOCKET_EVENTS.TAREA_CREADA, {
-    tareaId: result.tareaCorreccionId,
-    tipo: 'Corrección Autorización',
-  });
-
-  return result;
-}
 
 /**
  * Filtro DG — el Gerente Comercial rechaza como Corrección.
@@ -2162,9 +2053,21 @@ export default {
  * pero cuyas caras ya fueron todas resueltas (aprobadas o rechazadas).
  */
 export async function depurarTareasAutorizacionResueltas(): Promise<number> {
+  // BUG ticket #81359 (Aylin 29-sep-2026): las tareas de tipo
+  // 'Filtro Autorización Eliminación' y 'Autorización Eliminación'
+  // caían en este cron por el LIKE '%Autorización%' y se marcaban
+  // como Atendido sin ejecutar la eliminación real (7 tareas cerradas
+  // → 0 circuitos eliminados). El cron las dedupaba por
+  // (id_propuesta + tipo) y a la última la marcaba Atendido porque las
+  // caras ya estaban DG-aprobadas. Estos tipos tienen su propio flujo
+  // (aprobarEliminacionCampana / rechazarEliminacionCampana) que hace
+  // el soft-delete y no deben ser tocados por el cron.
   const tareasAbiertas = await prisma.tareas.findMany({
     where: {
       tipo: { contains: 'Autorización' },
+      NOT: {
+        tipo: { in: [TIPO_FILTRO_ELIMINACION, TIPO_AUTORIZACION_ELIMINACION] },
+      },
       estatus: { notIn: ['Atendido', 'Cancelado', 'Rechazado'] },
     },
     select: { id: true, tipo: true, id_propuesta: true, id_solicitud: true },
@@ -2367,21 +2270,73 @@ export async function depurarTareasAutorizacionResueltas(): Promise<number> {
 // (propuestas conservan su borrado directo).
 export const TIPO_FILTRO_ELIMINACION = 'Filtro Autorización Eliminación';
 export const TIPO_AUTORIZACION_ELIMINACION = 'Autorización Eliminación';
+// Tarea de aviso al asesor de que su circuito YA fue eliminado (tras aprobar).
+export const TIPO_AVISO_ELIMINACION = 'Aviso Eliminación';
+
+// Arma el detalle de los circuitos (catorcena, artículo, formato, caras, tarifa,
+// inversión) para tareas e historial. Debe llamarse ANTES de borrar las caras.
+export interface CircuitoDetalle {
+  articulo: string; formato: string; catorcena: string;
+  caras: number; tarifa: number; inversion: number;
+}
+export async function construirDetalleCircuitos(caraIds: number[]): Promise<{ items: CircuitoDetalle[]; resumen: string }> {
+  if (!caraIds || caraIds.length === 0) return { items: [], resumen: '' };
+  const caras = await prisma.solicitudCaras.findMany({
+    where: { id: { in: caraIds } },
+    select: {
+      articulo: true, formato: true, caras: true, caras_flujo: true,
+      caras_contraflujo: true, bonificacion: true, tarifa_publica: true,
+      costo: true, inicio_periodo: true,
+    },
+  });
+  const catorcenas = await prisma.catorcenas.findMany({
+    select: { numero_catorcena: true, a_o: true, fecha_inicio: true, fecha_fin: true },
+  });
+  const fmtCat = (d: unknown): string => {
+    if (!d) return '';
+    const t = d instanceof Date ? d : new Date(d as string);
+    if (isNaN(t.getTime())) return '';
+    const cat = catorcenas.find(c => {
+      const fi = c.fecha_inicio instanceof Date ? c.fecha_inicio : new Date(c.fecha_inicio as unknown as string);
+      const ff = c.fecha_fin instanceof Date ? c.fecha_fin : new Date(c.fecha_fin as unknown as string);
+      return t >= fi && t <= ff;
+    });
+    if (cat) return `Cat ${cat.numero_catorcena}/${cat.a_o}`;
+    return `${t.getUTCFullYear()}-${String(t.getUTCMonth() + 1).padStart(2, '0')}-${String(t.getUTCDate()).padStart(2, '0')}`;
+  };
+  const items: CircuitoDetalle[] = caras.map(c => {
+    const numCaras = ((Number(c.caras_flujo) || 0) + (Number(c.caras_contraflujo) || 0)) || Number(c.caras) || Number(c.bonificacion) || 0;
+    return {
+      articulo: c.articulo || '',
+      formato: c.formato || '',
+      catorcena: fmtCat(c.inicio_periodo),
+      caras: numCaras,
+      tarifa: Number(c.tarifa_publica) || 0,
+      inversion: Number(c.costo) || 0,
+    };
+  });
+  const money = (n: number) => `$${(n || 0).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const resumen = items.map(i =>
+    `• ${i.catorcena} — ${i.articulo}${i.formato ? ` (${i.formato})` : ''} — ${i.caras} cara(s) — tarifa ${money(i.tarifa)} — inversión ${money(i.inversion)}`
+  ).join('\n');
+  return { items, resumen };
+}
 
 /** Ejecuta el borrado REAL de caras de campaña (mismo efecto que el deleteCara
  *  original): soft-delete de reservas + hard-delete de caras + historial. Re-chequea
  *  el candado de APS por si se asignó entre la solicitud y la aprobación. */
 export async function ejecutarEliminacionCarasCampana(
   caraIds: number[],
-  usuarioNombre: string
-): Promise<{ eliminadas: number; reservas: number }> {
-  if (!caraIds || caraIds.length === 0) return { eliminadas: 0, reservas: 0 };
+  solicitanteNombre: string,
+  autorizadoPor?: string
+): Promise<{ eliminadas: number; reservas: number; circuitos: CircuitoDetalle[]; resumen: string }> {
+  if (!caraIds || caraIds.length === 0) return { eliminadas: 0, reservas: 0, circuitos: [], resumen: '' };
 
   const carasParaHistorial = await prisma.solicitudCaras.findMany({
     where: { id: { in: caraIds } },
     select: { id: true, idquote: true, articulo: true, formato: true },
   });
-  if (carasParaHistorial.length === 0) return { eliminadas: 0, reservas: 0 };
+  if (carasParaHistorial.length === 0) return { eliminadas: 0, reservas: 0, circuitos: [], resumen: '' };
 
   // Candado APS (defensivo): si alguna reserva ya tiene APS, no se borra.
   const apsAsignados = await prisma.reservas.findMany({
@@ -2396,6 +2351,9 @@ export async function ejecutarEliminacionCarasCampana(
   const reservasCount = await prisma.reservas.count({
     where: { solicitudCaras_id: { in: caraIds }, deleted_at: null },
   });
+
+  // Detalle de los circuitos ANTES de borrarlos (para el historial completo).
+  const detalle = await construirDetalleCircuitos(caraIds);
 
   await prisma.$transaction([
     prisma.reservas.updateMany({
@@ -2414,16 +2372,38 @@ export async function ejecutarEliminacionCarasCampana(
         accion: 'Eliminación de circuito',
         fecha_hora: new Date(),
         detalles: JSON.stringify({
-          usuario: usuarioNombre,
+          // usuario = quien la SOLICITÓ (asesor) → el BI atribuye por este campo.
+          usuario: solicitanteNombre,
+          // autorizadoPor = quien la aprobó (gerente/DG); vacío en el flujo directo.
+          ...(autorizadoPor ? { autorizadoPor } : {}),
           origen: 'campaña',
           via: 'autorización',
           reservas_eliminadas: reservasCount,
-          circuitos: carasParaHistorial.map((c) => ({ articulo: c.articulo, formato: c.formato })),
+          // Detalle completo para que el historial se lea claro: cada circuito
+          // con catorcena, artículo, formato, caras, tarifa e inversión, más un
+          // resumen textual listo para mostrar.
+          circuitos: detalle.items,
+          resumen: detalle.resumen,
         }),
       },
     });
   }
-  return { eliminadas: caraIds.length, reservas: reservasCount };
+
+  // Jos 2026-11-10 (ticket #516): mantener solicitud.presupuesto sincronizado
+  // tras eliminar circuitos — cubre el bypass sinAutorizacion, la excepción
+  // de Luis y el camino normal cuando DG aprueba la autorización. Lazy import
+  // para evitar ciclos con los controllers.
+  try {
+    const idquotes = Array.from(new Set(carasParaHistorial.map(c => c.idquote).filter(Boolean)));
+    if (idquotes.length > 0) {
+      const { recalcularPresupuestoMultiple } = await import('./solicitud-presupuesto.service');
+      void recalcularPresupuestoMultiple(idquotes as string[]);
+    }
+  } catch (e) {
+    console.error('[ejecutarEliminacionCarasCampana] no se pudo recalcular presupuesto:', e);
+  }
+
+  return { eliminadas: caraIds.length, reservas: reservasCount, circuitos: detalle.items, resumen: detalle.resumen };
 }
 
 /** Crea la tarea de autorización de eliminación (Filtro GC si el asesor tiene
@@ -2465,18 +2445,46 @@ export async function crearAutorizacionEliminacionCampana(params: {
 
   const tituloBase = `Eliminación de ${caraIdsNuevas.length} circuito(s) — Campaña #${campaniaId}`;
   const motivoTxt = (motivo || '').trim();
-  const desc = `${solicitanteNombre} solicita eliminar ${caraIdsNuevas.length} circuito(s) de la Campaña #${campaniaId}.`
+  // Detalle claro de qué se va a eliminar (cat, artículo, caras, tarifa, inversión).
+  const { resumen: detalleCircuitos } = await construirDetalleCircuitos(caraIdsNuevas);
+  const desc = `🗑️ ELIMINACIÓN DE CIRCUITOS — ${solicitanteNombre} solicita eliminar ${caraIdsNuevas.length} circuito(s) de la Campaña #${campaniaId}.`
     + (motivoTxt ? `\n\nMotivo de eliminación: ${motivoTxt}` : '')
-    + (resumen ? `\n${resumen}` : '');
+    + (detalleCircuitos ? `\n\nCircuitos a eliminar:\n${detalleCircuitos}` : (resumen ? `\n${resumen}` : ''));
 
-  // [Solo Gerencia] La eliminación NUNCA va a DG: debe llegar al GERENTE de
-  // autorización del asesor (miembro del equipo con proposito 'filtro_autorizacion').
-  // Si el asesor no tiene gerente configurado, se BLOQUEA (no se escala a Dirección).
-  if (!gc) {
-    throw new Error('No se encontró Gerente de autorización para el asesor de esta campaña. Revisa su equipo de filtro de autorización.');
+  // [Normal: solo Gerencia] La eliminación va al GERENTE de autorización del asesor
+  // (miembro del equipo con proposito 'filtro_autorizacion'). Si no tiene gerente,
+  // se BLOQUEA (no se escala a Dirección) — comportamiento CIMU/TRADE intacto.
+  // [UDC] El asesor de aeropuerto NO está en un equipo de filtro → no hay gerente.
+  // Decisión de Mario (2026-10-28): en ventas UDC la autorización de eliminación va
+  // DIRECTO a Dirección General (tarea 'Autorización Eliminación', el fallback que
+  // aprueba DG y borra). Así no truena con 500.
+  const solElim = await prisma.solicitud.findUnique({ where: { id: solicitudId }, select: { sap_database: true } });
+  const esVentaUDCElim = (solElim?.sap_database || '').toUpperCase() === 'UDC';
+  let responsables: { id: number; nombre: string }[];
+  let tipoTarea: string;
+  if (esVentaUDCElim) {
+    const dgUsers = await prisma.usuario.findMany({
+      where: {
+        deleted_at: null,
+        OR: [
+          { puesto: 'DG' }, { puesto: 'Director General' }, { puesto: 'Dirección General' },
+          { puesto: 'Direccion General' }, { user_role: 'Director General' },
+        ],
+      },
+      select: { id: true, nombre: true },
+    });
+    if (dgUsers.length === 0) {
+      throw new Error('No hay usuarios Director General para autorizar la eliminación de la venta UDC.');
+    }
+    responsables = dgUsers.map((u) => ({ id: u.id, nombre: u.nombre }));
+    tipoTarea = TIPO_AUTORIZACION_ELIMINACION;
+  } else {
+    if (!gc) {
+      throw new Error('No se encontró Gerente de autorización para el asesor de esta campaña. Revisa su equipo de filtro de autorización.');
+    }
+    responsables = [{ id: gc.id, nombre: gc.nombre }];
+    tipoTarea = TIPO_FILTRO_ELIMINACION;
   }
-  const responsables: { id: number; nombre: string }[] = [{ id: gc.id, nombre: gc.nombre }];
-  const tipoTarea: string = TIPO_FILTRO_ELIMINACION;
 
   const tarea = await prisma.tareas.create({
     data: {
@@ -2502,7 +2510,7 @@ export async function crearAutorizacionEliminacionCampana(params: {
       tipo: 'autorizacion_solicitud_campana',
       ref_id: campaniaId,
       accion: `${solicitanteNombre} solicitó autorización para eliminar ${caraIdsNuevas.length} circuito(s)`,
-      detalles: JSON.stringify({ tareaId: tarea.id, caraIds: caraIdsNuevas, conFiltro: !!gc }),
+      detalles: JSON.stringify({ tareaId: tarea.id, solicitanteNombre, caraIds: caraIdsNuevas, conFiltro: !!gc }),
     },
   });
 
@@ -2529,16 +2537,85 @@ export async function aprobarEliminacionCampana(
 
   const caraIds = (tarea.ids_reservas || '').split(',').map((s) => parseInt(s.trim())).filter((n) => !isNaN(n));
 
-  const res = await ejecutarEliminacionCarasCampana(caraIds, aprobadorNombre);
+  // Atribución: la eliminación es de quien la SOLICITÓ (asesor), no del aprobador.
+  // Recuperamos al solicitante del evento de solicitud ligado a esta tarea. Los
+  // eventos nuevos lo traen en detalles.solicitanteNombre; los viejos se parsean
+  // del texto de la acción. Último recurso: el aprobador (comportamiento previo).
+  let solicitanteNombre = '';
+  const evtSolicitud = await prisma.historial.findFirst({
+    where: { tipo: 'autorizacion_solicitud_campana', detalles: { contains: `"tareaId":${tareaId},` } },
+    orderBy: { id: 'desc' },
+  });
+  if (evtSolicitud) {
+    try {
+      const d = JSON.parse(evtSolicitud.detalles || '{}');
+      if (Number(d?.tareaId) === tareaId && d?.solicitanteNombre) solicitanteNombre = String(d.solicitanteNombre);
+    } catch { /* detalles no parseable — se ignora */ }
+    if (!solicitanteNombre && evtSolicitud.accion) {
+      const m = evtSolicitud.accion.match(/^(.*?)\s+solicit[óo]\s+autorizaci[óo]n/i);
+      if (m) solicitanteNombre = m[1].trim();
+    }
+  }
+  if (!solicitanteNombre) solicitanteNombre = aprobadorNombre;
+
+  const res = await ejecutarEliminacionCarasCampana(caraIds, solicitanteNombre, aprobadorNombre);
   await prisma.tareas.update({ where: { id: tareaId }, data: { estatus: 'Atendido' } });
   await prisma.historial.create({
     data: {
       tipo: 'autorizacion_solicitud_campana',
       ref_id: tarea.campania_id || 0,
       accion: `${aprobadorNombre} (Gerencia) aprobó la eliminación de ${res.eliminadas} circuito(s)`,
-      detalles: JSON.stringify({ tareaId, eliminadas: res.eliminadas, reservas: res.reservas, comentario: (comentario || '').trim() || null }),
+      detalles: JSON.stringify({
+        tareaId,
+        eliminadas: res.eliminadas,
+        reservas: res.reservas,
+        comentario: (comentario || '').trim() || null,
+        // Qué se eliminó, a detalle: cat / artículo / caras / tarifa / inversión.
+        circuitos: res.circuitos,
+        resumen: res.resumen,
+      }),
     },
   });
+
+  // Aviso al ASESOR que lo solicitó: su circuito ya fue eliminado (tras la
+  // autorización). Mismo patrón de destinatario que el rechazo (solicitud
+  // .usuario_id). Se le detalla exactamente qué se eliminó.
+  try {
+    const solicitudId = parseInt(tarea.id_solicitud);
+    const solicitud = !isNaN(solicitudId)
+      ? await prisma.solicitud.findUnique({ where: { id: solicitudId }, select: { usuario_id: true, nombre_usuario: true } })
+      : null;
+    const destinatarioId = solicitud?.usuario_id ?? null;
+    const destinatarioNombre = solicitud?.nombre_usuario || solicitanteNombre;
+    if (destinatarioId) {
+      await prisma.tareas.create({
+        data: {
+          tipo: TIPO_AVISO_ELIMINACION,
+          titulo: `Circuito(s) eliminado(s) — Campaña #${tarea.campania_id}`,
+          descripcion:
+            `✅ Se autorizó y eliminó ${res.eliminadas} circuito(s) que solicitaste de la Campaña #${tarea.campania_id}`
+            + ` (autorizó ${aprobadorNombre}, Gerencia).`
+            + (res.resumen ? `\n\nCircuitos eliminados:\n${res.resumen}` : '')
+            + ((comentario || '').trim() ? `\n\nComentario: ${(comentario || '').trim()}` : ''),
+          estatus: 'Pendiente',
+          id_responsable: destinatarioId,
+          responsable: destinatarioNombre,
+          id_solicitud: tarea.id_solicitud,
+          id_propuesta: tarea.id_propuesta,
+          campania_id: tarea.campania_id,
+          contenido: 'campana',
+          id_asignado: String(destinatarioId),
+          asignado: destinatarioNombre,
+          fecha_fin: new Date(),
+        },
+      });
+      emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, { tareaId, tipo: TIPO_AVISO_ELIMINACION });
+    }
+  } catch (e) {
+    // El aviso es best-effort: si falla no debe tumbar la aprobación ya hecha.
+    console.error('[aprobarEliminacionCampana] no se pudo crear el aviso al asesor:', e);
+  }
+
   emitToAll(SOCKET_EVENTS.TAREA_CREADA, { tareaId, tipo: tarea.tipo || TIPO_AUTORIZACION_ELIMINACION });
   return { accion: 'eliminado', eliminadas: res.eliminadas };
 }

@@ -1,7 +1,7 @@
 import { Response } from 'express';
 import prisma from '../utils/prisma';
 import { AuthRequest } from '../types';
-import { getMexicoDate } from '../utils/dateHelper';
+import { getMexicoDate, normalizaHoraHHMM } from '../utils/dateHelper';
 import {
   calcularEstadoAutorizacion,
   verificarCarasPendientes,
@@ -11,8 +11,6 @@ import {
   conservarAprobacionSiIncrementa,
   aprobarFiltroDg,
   rechazarFiltroDgComoCorreccion,
-  aprobarFiltroDcm,
-  rechazarFiltroDcmComoCorreccion,
 } from '../services/autorizacion.service';
 import { autoReservarCircuitoSiAplica } from '../services/circuitos.service';
 import { isCircuitoDigital } from '../lib/circuitos';
@@ -23,6 +21,21 @@ import { correoPermitido } from '../utils/correoPrefs';
 import nodemailer from 'nodemailer';
 import { uploadBufferToSpaces } from '../config/spaces';
 import { serializeBigInt } from '../utils/serialization';
+import { recalcularPresupuestoSolicitud } from '../services/solicitud-presupuesto.service';
+import {
+  parseAutorizacionFiltro,
+  parseStatusLista,
+  parseEstatusValorLista,
+  sqlDetallesDespuesEn,
+  periodoDesdeFiltro,
+  sqlExisteCaraConAutorizacion,
+  sqlPropuestasConCambioAutorizacion,
+  resumenAutorizacionPorPropuesta,
+  cambiosAutorizacionPorPropuesta,
+  cambiosEstatusPorRef,
+  unirCambios,
+  type CambiosFechas,
+} from '../utils/autorizacionFiltro';
 
 const transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST || 'smtp.gmail.com',
@@ -430,6 +443,13 @@ export class SolicitudesController {
       const creacionDesde = (modoHistorial === 'creacion' ? fechaDesde : '') || (req.query.creacionDesde as string);
       const creacionHasta = (modoHistorial === 'creacion' ? fechaHasta : '') || (req.query.creacionHasta as string);
       const excludeRechazadas = req.query.excludeRechazadas === 'true';
+      // Filtro por autorización de circuitos (`autorizacion=pend_dg,...`) y
+      // estatus de autorización en el filtro de historial (`estatusValor=auth:x`).
+      // `includeCambios` agrega por fila las fechas de último cambio por estatus
+      // (para el orden "Último cambio"). Ver utils/autorizacionFiltro.
+      const autorizacionKeys = parseAutorizacionFiltro(req.query.autorizacion);
+      const estatusValorLista = parseEstatusValorLista(estatusValor);
+      const includeCambios = req.query.includeCambios === 'true';
 
       const where: Record<string, unknown> = {
         deleted_at: null,
@@ -438,14 +458,14 @@ export class SolicitudesController {
       // Filtro por default: ocultar 'Rechazada'. Si el usuario pide otro status
       // específico (Aprobada, Pendiente, etc.) se respeta. Si pide Rechazada
       // con excludeRechazadas=true, gana excludeRechazadas (siempre se ocultan).
-      if (excludeRechazadas) {
-        if (status && status !== 'Rechazada') {
-          where.status = status;
-        } else {
-          where.status = { not: 'Rechazada' };
-        }
-      } else if (status) {
-        where.status = status;
+      // `status` es multiselect (CSV). Si además viene `autorizacion`, el IN se
+      // combina en OR con el EXISTS de circuitos más abajo (misma lista en la UI).
+      const statusLista = parseStatusLista(status).filter(s => !excludeRechazadas || s !== 'Rechazada');
+      const statusEnOr = autorizacionKeys.length > 0;
+      if (statusLista.length > 0 && !statusEnOr) {
+        where.status = { in: statusLista };
+      } else if (excludeRechazadas) {
+        where.status = { not: 'Rechazada' };
       }
 
       // Search filter — semántica OR entre tags y OR entre campos. Permite
@@ -588,19 +608,33 @@ export class SolicitudesController {
       };
       const endOfDay = (s: string): Date => { const d = new Date(s); d.setHours(23, 59, 59, 999); return d; };
       if (cambioEstatusDesde || cambioEstatusHasta) {
-        const conds = [`tipo = 'Solicitud'`, `accion = 'Cambio de estado'`];
-        const qp: any[] = [];
-        if (cambioEstatusDesde) { conds.push('fecha_hora >= ?'); qp.push(new Date(cambioEstatusDesde)); }
-        if (cambioEstatusHasta) { conds.push('fecha_hora <= ?'); qp.push(endOfDay(cambioEstatusHasta)); }
-        // Filtro por estatus especifico (ej. "Pase a ventas"): match en el
-        // JSON `detalles` por el campo "despues" del cambio de estado.
-        if (estatusValor) {
-          conds.push('detalles LIKE ?');
-          qp.push(`%"despues":"${estatusValor}"%`);
+        // "Cambió a ..." es multiselect: OR entre estatus de la entidad (EXISTS
+        // sobre "Cambio de estado") y estatus de autorización de circuitos
+        // (historial de autorización de la propuesta; ver utils/autorizacionFiltro).
+        // Sin selección, cualquier cambio de estado en el rango.
+        const idsCambio = new Set<number>();
+        if (estatusValorLista.estatus.length > 0 || estatusValorLista.auth.length === 0) {
+          const conds = [`tipo = 'Solicitud'`, `accion = 'Cambio de estado'`];
+          const qp: any[] = [];
+          if (cambioEstatusDesde) { conds.push('fecha_hora >= ?'); qp.push(new Date(cambioEstatusDesde)); }
+          if (cambioEstatusHasta) { conds.push('fecha_hora <= ?'); qp.push(endOfDay(cambioEstatusHasta)); }
+          // Estatus especifico(s): match en el JSON `detalles` por "despues".
+          const d = sqlDetallesDespuesEn('detalles', estatusValorLista.estatus);
+          if (d.sql) { conds.push(d.sql); qp.push(...d.params); }
+          const rows = await prisma.$queryRawUnsafe<{ ref_id: number }[]>(
+            `SELECT DISTINCT ref_id FROM historial WHERE ${conds.join(' AND ')}`, ...qp);
+          rows.forEach(r => idsCambio.add(Number(r.ref_id)));
         }
-        const rows = await prisma.$queryRawUnsafe<{ ref_id: number }[]>(
-          `SELECT DISTINCT ref_id FROM historial WHERE ${conds.join(' AND ')}`, ...qp);
-        addHistorialIdFilter(rows.map(r => Number(r.ref_id)));
+        if (estatusValorLista.auth.length > 0) {
+          // Solicitudes cuya propuesta tiene historial de autorización con esas claves.
+          const sub = sqlPropuestasConCambioAutorizacion(estatusValorLista.auth, cambioEstatusDesde, cambioEstatusHasta);
+          const rows = await prisma.$queryRawUnsafe<{ id: number }[]>(
+            `SELECT DISTINCT s.id FROM solicitud s
+             INNER JOIN propuesta pr ON pr.solicitud_id = s.id AND pr.deleted_at IS NULL
+             WHERE s.deleted_at IS NULL AND pr.id IN (${sub.sql})`, ...sub.params);
+          rows.forEach(r => idsCambio.add(Number(r.id)));
+        }
+        addHistorialIdFilter([...idsCambio]);
       }
       if (creacionDesde || creacionHasta) {
         const conds = [`tipo = 'Solicitud'`, `accion IN ('Creación','Creacion','Inicio')`];
@@ -610,6 +644,29 @@ export class SolicitudesController {
         const rows = await prisma.$queryRawUnsafe<{ ref_id: number }[]>(
           `SELECT DISTINCT ref_id FROM historial WHERE ${conds.join(' AND ')}`, ...qp);
         addHistorialIdFilter(rows.map(r => Number(r.ref_id)));
+      }
+
+      // Filtro por autorización de circuitos: la solicitud entra si AL MENOS
+      // UN circuito de su propuesta está en alguno de los estatus pedidos. Con
+      // filtro de Periodo solo cuentan los circuitos que solapan ese rango.
+      const periodoAut = periodoDesdeFiltro(
+        filterFechaInicio && filterFechaFin ? { inicio: filterFechaInicio, fin: filterFechaFin } : null,
+        yearInicio, yearFin,
+      );
+      if (autorizacionKeys.length > 0) {
+        const ex = sqlExisteCaraConAutorizacion(autorizacionKeys, 'pr.id', periodoAut);
+        const rows = await prisma.$queryRawUnsafe<{ id: number }[]>(
+          `SELECT DISTINCT s.id FROM solicitud s
+           INNER JOIN propuesta pr ON pr.solicitud_id = s.id AND pr.deleted_at IS NULL
+           WHERE s.deleted_at IS NULL AND ${ex.sql}`, ...ex.params);
+        const idsAut = rows.map(r => Number(r.id));
+        if (statusLista.length > 0) {
+          // Estatus de entidad OR autorización de circuitos (una sola lista en la UI).
+          if (!Array.isArray(where.AND)) where.AND = where.AND ? [where.AND] : [];
+          (where.AND as any[]).push({ OR: [{ status: { in: statusLista } }, { id: { in: idsAut } }] });
+        } else {
+          addHistorialIdFilter(idsAut);
+        }
       }
 
       // Visibility filter: non-leadership roles only see their own records
@@ -678,6 +735,7 @@ export class SolicitudesController {
             cat_fin.numero_catorcena as catorcena_fin,
             cat_fin.año as anio_fin,
             cm.id as campania_id,
+            pr.id as propuesta_id,
             GROUP_CONCAT(DISTINCT NULLIF(sc.formato, '') ORDER BY sc.formato SEPARATOR ', ') as formatos
           FROM solicitud s
           LEFT JOIN propuesta pr ON pr.solicitud_id = s.id
@@ -692,10 +750,30 @@ export class SolicitudesController {
 
         const enrichMap = new Map(enrichmentData.map((e: any) => [Number(e.solicitud_id), e]));
 
+        // Resumen de autorización por fila (conteo de circuitos por estatus,
+        // acotado al periodo filtrado) y, si se pide, fechas de último cambio
+        // por estatus de entidad y de autorización para el orden "Último cambio".
+        const propuestaIdPorSolicitud = new Map<number, number>();
+        enrichmentData.forEach((e: any) => {
+          const pid = e.propuesta_id ? Number(e.propuesta_id) : 0;
+          if (pid > 0) propuestaIdPorSolicitud.set(Number(e.solicitud_id), pid);
+        });
+        const propuestaIdsPagina = Array.from(new Set(propuestaIdPorSolicitud.values()));
+        const [resumenAutMap, cambiosAutMap, cambiosEstatusMap] = await Promise.all([
+          resumenAutorizacionPorPropuesta(propuestaIdsPagina, periodoAut),
+          includeCambios ? cambiosAutorizacionPorPropuesta(propuestaIdsPagina) : Promise.resolve(new Map<number, CambiosFechas>()),
+          includeCambios ? cambiosEstatusPorRef('Solicitud', solicitudIds) : Promise.resolve(new Map<number, CambiosFechas>()),
+        ]);
+
         enrichedSolicitudes = solicitudes.map(s => {
           const extra = enrichMap.get(s.id);
+          const propuestaIdFila = propuestaIdPorSolicitud.get(s.id);
           return {
             ...s,
+            autorizacion_resumen: (propuestaIdFila && resumenAutMap.get(propuestaIdFila)) || null,
+            ...(includeCambios ? {
+              cambios: unirCambios(cambiosEstatusMap.get(s.id), propuestaIdFila ? cambiosAutMap.get(propuestaIdFila) : null),
+            } : {}),
             tipo_periodo: extra?.tipo_periodo || null,
             nombre_campania: extra?.nombre_campania || null,
             periodo_fecha_inicio: extra?.periodo_fecha_inicio || null,
@@ -721,25 +799,56 @@ export class SolicitudesController {
           });
         }
 
-        // Recalculate presupuesto based on catorcena filter (sum only overlapping caras)
-        if (filterFechaInicio && filterFechaFin) {
-          const presupuestoData = await prisma.$queryRawUnsafe<{ solicitud_id: number; presupuesto_filtrado: number }[]>(`
-            SELECT s.id as solicitud_id, COALESCE(SUM(sc.costo), 0) as presupuesto_filtrado
+        // Jos 2026-11-10 (ticket #516, Elvia #81488): el listado siempre
+        // devolvía el valor guardado en `solicitud.presupuesto`, pero ese
+        // campo no se actualiza cuando desde Propuestas se agregan o quitan
+        // caras. El detalle (modal) sí lo recalcula en vivo, por eso en
+        // el listado unos casos se veían mal (34% de las solicitudes del
+        // año tenían el número desfasado). Ahora siempre sumamos los
+        // `solicitudCaras` reales — misma fuente de verdad que el detalle.
+        // Si hay filtro de catorcena activo, se restringe a las caras cuyo
+        // periodo intersecta el rango seleccionado (comportamiento previo).
+        //
+        // `solicitud.id === propuesta.id === solicitudCaras.idquote` en QEB
+        // (el id se preserva al escalar de solicitud a propuesta), así que
+        // unimos directo sin pasar por propuesta.
+        const presupuestoQuery = (filterFechaInicio && filterFechaFin)
+          ? `
+            SELECT s.id as solicitud_id, COALESCE(SUM(sc.costo), 0) as presupuesto_real
             FROM solicitud s
-            LEFT JOIN propuesta pr ON pr.solicitud_id = s.id
-            LEFT JOIN solicitudCaras sc ON sc.idquote = CAST(pr.id AS CHAR) COLLATE utf8mb4_unicode_ci
+            LEFT JOIN solicitudCaras sc ON sc.idquote = CAST(s.id AS CHAR) COLLATE utf8mb4_unicode_ci
               AND sc.inicio_periodo <= ?
               AND sc.fin_periodo >= ?
             WHERE s.id IN (${placeholders})
             GROUP BY s.id
-          `, filterFechaFin, filterFechaInicio, ...solicitudIds);
-
-          const presupuestoMap = new Map(presupuestoData.map((p: any) => [Number(p.solicitud_id), Number(p.presupuesto_filtrado)]));
-          enrichedSolicitudes = enrichedSolicitudes.map((s: any) => ({
+          `
+          : `
+            SELECT s.id as solicitud_id, COALESCE(SUM(sc.costo), 0) as presupuesto_real
+            FROM solicitud s
+            LEFT JOIN solicitudCaras sc ON sc.idquote = CAST(s.id AS CHAR) COLLATE utf8mb4_unicode_ci
+            WHERE s.id IN (${placeholders})
+            GROUP BY s.id
+          `;
+        const presupuestoParams = (filterFechaInicio && filterFechaFin)
+          ? [filterFechaFin, filterFechaInicio, ...solicitudIds]
+          : [...solicitudIds];
+        const presupuestoData = await prisma.$queryRawUnsafe<{ solicitud_id: number; presupuesto_real: number }[]>(
+          presupuestoQuery,
+          ...presupuestoParams
+        );
+        const presupuestoMap = new Map(presupuestoData.map((p: any) => [Number(p.solicitud_id), Number(p.presupuesto_real)]));
+        enrichedSolicitudes = enrichedSolicitudes.map((s: any) => {
+          const presupuestoCalculado = presupuestoMap.get(s.id);
+          // Si la solicitud tiene caras, usamos la suma real. Si no tiene
+          // ninguna cara (caso raro pero posible — solicitud borrador),
+          // respetamos el valor guardado.
+          return {
             ...s,
-            presupuesto: presupuestoMap.get(s.id) ?? s.presupuesto,
-          }));
-        }
+            presupuesto: presupuestoCalculado && presupuestoCalculado > 0
+              ? presupuestoCalculado
+              : s.presupuesto,
+          };
+        });
       }
 
       // Group data if requested
@@ -856,9 +965,16 @@ export class SolicitudesController {
         autor_foto: c.autor_id ? (autoresMap.get(c.autor_id)?.foto_perfil || null) : null,
       }));
 
-      // Get historial
+      // Get historial. Incluye las entradas de CARA (nueva/cambio) que se guardan
+      // con ref_id = propuesta.id y tipo 'autorizacion_*_solicitud' — antes NO
+      // salían en el detalle de la solicitud (bug Jos: las caras no aparecían).
       const historial = await prisma.historial.findMany({
-        where: { ref_id: solicitud.id, tipo: 'Solicitud' },
+        where: {
+          OR: [
+            { ref_id: solicitud.id, tipo: 'Solicitud' },
+            ...(propuesta ? [{ ref_id: propuesta.id, tipo: { in: ['autorizacion_nueva_cara_solicitud', 'autorizacion_cambio_solicitud'] } }] : []),
+          ],
+        },
         orderBy: { fecha_hora: 'desc' },
       });
 
@@ -955,20 +1071,22 @@ export class SolicitudesController {
         }) : 0;
 
         const bloqueaAvance = totalPend > 0 || totalCorr > 0 || totalRech > 0;
-        // Cierre: bloquea con pendiente/correccion, o con mezcla rechazado+aprobado.
-        const bloqueaCierre = totalPend > 0 || totalCorr > 0 || (totalRech > 0 && totalAprob > 0);
+        // Cierre (Rechazada/Cancelada): SOLO bloquea si hay circuitos
+        // 'pendiente' (direccion aun no respondio). Rechazado, correccion y
+        // aprobado — en cualquier combinacion — SI permite cerrar. Feedback
+        // Jos 2026-09-11: si el asesor quiere rechazar/cancelar aunque tenga
+        // algunos aprobados/en correccion, se le permite (asume que sabe lo
+        // que hace).
+        const bloqueaCierre = totalPend > 0;
 
         if ((esAvance && bloqueaAvance) || (!esAvance && bloqueaCierre)) {
           const partes: string[] = [];
           if (totalPend > 0) partes.push(`${totalPend} pendiente(s)`);
-          if (totalCorr > 0) partes.push(`${totalCorr} en correccion`);
+          if (esAvance && totalCorr > 0) partes.push(`${totalCorr} en correccion`);
           if (esAvance && totalRech > 0) partes.push(`${totalRech} rechazado(s)`);
-          if (!esAvance && totalRech > 0 && totalAprob > 0) {
-            partes.push(`${totalRech} rechazado(s) mezclado(s) con ${totalAprob} aprobado(s)`);
-          }
           res.status(400).json({
             success: false,
-            error: `No se puede cambiar el estatus a "${status}": hay circuitos que impiden ${esAvance ? 'el avance' : 'el cierre'} — ${partes.join(', ')}. ${esAvance ? 'Corrigelos y espera la autorizacion antes de continuar.' : 'Resuelve los aprobados/rechazados primero (para cerrar directo, todos los circuitos deben estar rechazados).'}`,
+            error: `No se puede cambiar el estatus a "${status}": hay circuitos que impiden ${esAvance ? 'el avance' : 'el cierre'} — ${partes.join(', ')}. ${esAvance ? 'Corrigelos y espera la autorizacion antes de continuar.' : 'Espera a que direccion resuelva los pendientes antes de cerrar.'}`,
             autorizacion: {
               pendientesDg: auth.pendientesDg.length,
               pendientesDcm: auth.pendientesDcm.length,
@@ -1175,15 +1293,15 @@ export class SolicitudesController {
             autorizacion_dcm: 'aprobado',
           },
         });
-        const bloquea = totalPend > 0 || totalCorr > 0 || (totalRech > 0 && totalAprob > 0);
+        // Bote de basura: SOLO bloquea con pendiente. Aprobado, rechazado
+        // y correccion se permiten (feedback Jos 2026-09-11).
+        const bloquea = totalPend > 0;
         if (bloquea) {
           const partes: string[] = [];
           if (totalPend > 0) partes.push(`${totalPend} pendiente(s)`);
-          if (totalCorr > 0) partes.push(`${totalCorr} en correccion`);
-          if (totalRech > 0 && totalAprob > 0) partes.push(`${totalRech} rechazado(s) mezclado(s) con ${totalAprob} aprobado(s)`);
           res.status(400).json({
             success: false,
-            error: `No se puede eliminar la solicitud: hay circuitos que impiden el cierre — ${partes.join(', ')}. Resuelve los circuitos abiertos o mezclados antes de continuar.`,
+            error: `No se puede eliminar la solicitud: hay circuitos que impiden el cierre — ${partes.join(', ')}. Espera a que direccion resuelva los pendientes antes de continuar.`,
             autorizacion: {
               pendientesDg: auth.pendientesDg.length,
               pendientesDcm: auth.pendientesDcm.length,
@@ -1366,17 +1484,20 @@ export class SolicitudesController {
       const creacionDesde = (modoHistorial === 'creacion' ? fechaDesde : '') || (req.query.creacionDesde as string);
       const creacionHasta = (modoHistorial === 'creacion' ? fechaHasta : '') || (req.query.creacionHasta as string);
       const excludeRechazadas = req.query.excludeRechazadas === 'true';
+      // Filtro por autorización de circuitos — mismo contrato que getAll.
+      const autorizacionKeys = parseAutorizacionFiltro(req.query.autorizacion);
+      const estatusValorLista = parseEstatusValorLista(estatusValor);
 
       const where: Record<string, unknown> = { deleted_at: null };
 
-      if (excludeRechazadas) {
-        if (status && status !== 'Rechazada') {
-          where.status = status;
-        } else {
-          where.status = { not: 'Rechazada' };
-        }
-      } else if (status) {
-        where.status = status;
+      // Multiselect (CSV); con `autorizacion` el IN va en OR más abajo. Mismo
+      // criterio que getAll.
+      const statusLista = parseStatusLista(status).filter(s => !excludeRechazadas || s !== 'Rechazada');
+      const statusEnOr = autorizacionKeys.length > 0;
+      if (statusLista.length > 0 && !statusEnOr) {
+        where.status = { in: statusLista };
+      } else if (excludeRechazadas) {
+        where.status = { not: 'Rechazada' };
       }
 
       // Search filter — mismo formato que getAll: OR entre tags, OR entre
@@ -1429,14 +1550,33 @@ export class SolicitudesController {
       };
       const endOfDay = (s: string): Date => { const d = new Date(s); d.setHours(23, 59, 59, 999); return d; };
       if (cambioEstatusDesde || cambioEstatusHasta) {
-        const conds = [`tipo = 'Solicitud'`, `accion = 'Cambio de estado'`];
-        const qp: any[] = [];
-        if (cambioEstatusDesde) { conds.push('fecha_hora >= ?'); qp.push(new Date(cambioEstatusDesde)); }
-        if (cambioEstatusHasta) { conds.push('fecha_hora <= ?'); qp.push(endOfDay(cambioEstatusHasta)); }
-        if (estatusValor) { conds.push('detalles LIKE ?'); qp.push(`%"despues":"${estatusValor}"%`); }
-        const rows = await prisma.$queryRawUnsafe<{ ref_id: number }[]>(
-          `SELECT DISTINCT ref_id FROM historial WHERE ${conds.join(' AND ')}`, ...qp);
-        addIdFilter(rows.map(r => Number(r.ref_id)));
+        // "Cambió a ..." es multiselect: OR entre estatus de la entidad (EXISTS
+        // sobre "Cambio de estado") y estatus de autorización de circuitos
+        // (historial de autorización de la propuesta; ver utils/autorizacionFiltro).
+        // Sin selección, cualquier cambio de estado en el rango.
+        const idsCambio = new Set<number>();
+        if (estatusValorLista.estatus.length > 0 || estatusValorLista.auth.length === 0) {
+          const conds = [`tipo = 'Solicitud'`, `accion = 'Cambio de estado'`];
+          const qp: any[] = [];
+          if (cambioEstatusDesde) { conds.push('fecha_hora >= ?'); qp.push(new Date(cambioEstatusDesde)); }
+          if (cambioEstatusHasta) { conds.push('fecha_hora <= ?'); qp.push(endOfDay(cambioEstatusHasta)); }
+          // Estatus especifico(s): match en el JSON `detalles` por "despues".
+          const d = sqlDetallesDespuesEn('detalles', estatusValorLista.estatus);
+          if (d.sql) { conds.push(d.sql); qp.push(...d.params); }
+          const rows = await prisma.$queryRawUnsafe<{ ref_id: number }[]>(
+            `SELECT DISTINCT ref_id FROM historial WHERE ${conds.join(' AND ')}`, ...qp);
+          rows.forEach(r => idsCambio.add(Number(r.ref_id)));
+        }
+        if (estatusValorLista.auth.length > 0) {
+          // Solicitudes cuya propuesta tiene historial de autorización con esas claves.
+          const sub = sqlPropuestasConCambioAutorizacion(estatusValorLista.auth, cambioEstatusDesde, cambioEstatusHasta);
+          const rows = await prisma.$queryRawUnsafe<{ id: number }[]>(
+            `SELECT DISTINCT s.id FROM solicitud s
+             INNER JOIN propuesta pr ON pr.solicitud_id = s.id AND pr.deleted_at IS NULL
+             WHERE s.deleted_at IS NULL AND pr.id IN (${sub.sql})`, ...sub.params);
+          rows.forEach(r => idsCambio.add(Number(r.id)));
+        }
+        addIdFilter([...idsCambio]);
       }
       if (creacionDesde || creacionHasta) {
         const conds = [`tipo = 'Solicitud'`, `accion IN ('Creación','Creacion','Inicio')`];
@@ -1542,6 +1682,31 @@ export class SolicitudesController {
           where.id = { in: periodIds.map(r => r.id) };
         } else {
           where.id = { in: [] };
+        }
+      }
+
+      // Filtro por autorización de circuitos (mismo EXISTS que getAll, con el
+      // mismo recorte por periodo) para que los KPIs cuadren con el listado.
+      if (autorizacionKeys.length > 0) {
+        let catRango: { inicio: Date; fin: Date } | null = null;
+        if (yearInicio && yearFin && catorcenaInicio && catorcenaFin) {
+          const [ci, cf] = await Promise.all([
+            prisma.catorcenas.findFirst({ where: { a_o: parseInt(yearInicio), numero_catorcena: parseInt(catorcenaInicio) } }),
+            prisma.catorcenas.findFirst({ where: { a_o: parseInt(yearFin), numero_catorcena: parseInt(catorcenaFin) } }),
+          ]);
+          if (ci && cf) catRango = { inicio: ci.fecha_inicio, fin: cf.fecha_fin };
+        }
+        const ex = sqlExisteCaraConAutorizacion(autorizacionKeys, 'pr.id', periodoDesdeFiltro(catRango, yearInicio, yearFin));
+        const rows = await prisma.$queryRawUnsafe<{ id: number }[]>(
+          `SELECT DISTINCT s.id FROM solicitud s
+           INNER JOIN propuesta pr ON pr.solicitud_id = s.id AND pr.deleted_at IS NULL
+           WHERE s.deleted_at IS NULL AND ${ex.sql}`, ...ex.params);
+        const idsAut = rows.map(r => Number(r.id));
+        if (statusLista.length > 0) {
+          if (!Array.isArray(where.AND)) where.AND = where.AND ? [where.AND] : [];
+          (where.AND as any[]).push({ OR: [{ status: { in: statusLista } }, { id: { in: idsAut } }] });
+        } else {
+          addIdFilter(idsAut);
         }
       }
 
@@ -2044,6 +2209,35 @@ export class SolicitudesController {
 
   async create(req: AuthRequest, res: Response): Promise<void> {
     try {
+      // Guard de rol — Feedback 2026-09-10 (Jos, caso Andrea 81315/81188):
+      // el back no validaba rol al crear solicitud. Cualquier usuario con
+      // token valido podia pegarle al endpoint aunque el front oculte el
+      // boton (ejemplo Analista de Servicio al Cliente creando solicitudes
+      // desde su sesion sin permiso). Whitelist estricta: solo asesores y
+      // roles administrativos pueden crear. Debe estar sincronizado con
+      // canCreateSolicitudes=true de front/src/lib/permissions.ts.
+      const ROLES_CREAR_SOLICITUD = new Set([
+        'Asesor Comercial',
+        'Asesor Comercial Aeropuerto',
+        'Asesor Analista',
+        'Gerente Comercial',
+        'Gerente Comercial Vía Pública',
+        'Gerente Comercial Via Publica',
+        'Gerente Comercial Plazas',
+        'Gerente Comercial (Plazas)',
+        'Gerente Comercial Aeropuerto',
+        'Administrador',
+        'DEV',
+      ]);
+      const userRolReq = req.user?.rol;
+      if (!userRolReq || !ROLES_CREAR_SOLICITUD.has(userRolReq)) {
+        res.status(403).json({
+          success: false,
+          error: `Tu rol (${userRolReq || 'sin rol'}) no tiene permiso para crear solicitudes.`,
+        });
+        return;
+      }
+
       const {
         // Client data
         cliente_id,
@@ -2351,7 +2545,8 @@ export class SolicitudesController {
             bonificacion: bonificacionForAuth,
             costo: cara.costo,
             tarifa_publica: cara.tarifa_publica || 0,
-            articulo: cara.articulo || null
+            articulo: cara.articulo || null,
+            sap_database: sap_database_final,
           }, userId);
 
           // BF/CF/CT: el conteo total va a bonificacion; caras/flujo/contra = 0
@@ -2383,6 +2578,9 @@ export class SolicitudesController {
               autorizacion_dcm: estadoResult.autorizacion_dcm,
               cortesia: (cara.articulo || articulo || '').toUpperCase().startsWith('CT') ? 1 : 0,
               grupo_rt_bf: cara.grupo_rt_bf || null,
+              // Horario diario solo para circuitos digitales (feature Horario inicio/fin).
+              hora_inicio: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_inicio) : null,
+              hora_fin: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_fin) : null,
             },
           });
           // grupo_masivo_id (campo nuevo, escrito por SQL crudo hasta regenerar Prisma client)
@@ -2460,6 +2658,19 @@ export class SolicitudesController {
         timeout: 120000, // 2 minutes for the transaction to complete
       });
 
+      // Audit historial 'Creación de circuito' por cada cara creada (hueco previo al caso Oral B:
+      // solicitudes.controller.create/update creaban caras completas sin pasar por registrarCaraNueva,
+      // que solo se llamaba en propuestas/campanas.controller.createCara — ese se dispara solo con
+      // circuitos shell '0 caras'. Las caras COMPLETAS que entran por este path quedaban silenciosas).
+      try {
+        const { registrarCaraNueva } = await import('../utils/historialCaras');
+        for (const cara of result.caras) {
+          await registrarCaraNueva(result.propuesta.id, 'solicitud', userName, cara.id);
+        }
+      } catch (err) {
+        console.error('[audit creación de circuito solicitud.create] fallo:', err);
+      }
+
       // Verificar caras pendientes de autorización (no debe bloquear la respuesta)
       let autorizacionInfo: { tienePendientes: boolean; pendientesDg: any[]; pendientesDcm: any[] } = { tienePendientes: false, pendientesDg: [], pendientesDcm: [] };
       try {
@@ -2467,6 +2678,19 @@ export class SolicitudesController {
         console.log('[create] Verificando pendientes después de transacción:', autorizacionInfo);
       } catch (err) {
         console.error('[create] Error verificando pendientes (no-blocking):', err);
+      }
+
+      // Ligar pruebas de color pre-existentes de la propuesta al campania_id
+      // recién creado. Feedback Jos 2026-09-25: las pruebas hechas desde
+      // propuesta deben aparecer también en el gestor de artes de la campaña.
+      try {
+        const { vincularPruebasConCampania } = await import('../services/pruebasColor.service');
+        const vinculadas = await vincularPruebasConCampania(result.propuesta.id, result.campania.id);
+        if (vinculadas > 0) {
+          console.log(`[create] ${vinculadas} prueba(s) de color vinculadas a campaña #${result.campania.id}`);
+        }
+      } catch (err) {
+        console.error('[create] vincularPruebasConCampania falló (no-blocking):', err);
       }
 
       // Crear tareas de autorización ANTES de responder, dentro del ciclo de
@@ -2513,6 +2737,14 @@ export class SolicitudesController {
         message: mensaje,
         autorizacion: autorizacionInfo,
       });
+
+      // Asegurar que solicitud.presupuesto quede sincronizado con la suma real
+      // de caras (Jos 2026-11-10, ticket #516). El flujo normal ya calcula
+      // `presupuesto: presupuesto || totalInversion` al insertar la solicitud,
+      // pero si el front manda un presupuesto distinto al total (ej. el valor
+      // tecleado por el asesor en el modal), queda guardado algo distinto a la
+      // suma real. Este fire-and-forget la re-suma al final para blindar.
+      void recalcularPresupuestoSolicitud(result.solicitud.id);
 
       // Emitir eventos WebSocket (siempre, independiente de lógica post-transacción)
       emitToSolicitudes(SOCKET_EVENTS.SOLICITUD_CREADA, {
@@ -3021,6 +3253,73 @@ export class SolicitudesController {
               },
             });
           }
+
+          // Seguimiento Propuesta para Analistas de Servicio al Cliente.
+          // Antes solo el creador y Trafico recibian tarea al atender la solicitud;
+          // los Analistas quedaban fuera del flujo hasta que la propuesta pasaba a
+          // Ventas y se convertia en campania (ahi recien les llegaba Seguimiento
+          // Campania). Ahora se les asigna desde este pase para que participen y
+          // reciban la notificacion de propuesta nueva.
+          const analistas = await tx.usuario.findMany({
+            where: {
+              puesto: 'Analista de Servicio al Cliente',
+              deleted_at: null,
+              ...(solicitud.usuario_id ? { id: { not: solicitud.usuario_id } } : {}),
+            },
+            select: { id: true, nombre: true },
+          });
+          for (const analista of analistas) {
+            await tx.tareas.create({
+              data: {
+                fecha_inicio: ahoraMx,
+                fecha_fin: fechaFinMx,
+                tipo: 'Seguimiento Propuesta',
+                responsable: analista.nombre,
+                id_responsable: analista.id,
+                asignado: analista.nombre,
+                id_asignado: analista.id.toString(),
+                estatus: 'Pendiente',
+                descripcion: `Dar seguimiento a la propuesta: ${cotizacionData?.nombre_campania || ''}`,
+                titulo: `Seguimiento Propuesta`,
+                id_propuesta: propuesta.id.toString(),
+                id_solicitud: solicitud.id.toString(),
+                campania_id: campaniaData?.id || null,
+              },
+            });
+          }
+
+          // Agregar Analistas al id_asignado de la propuesta sin duplicar lo que ya
+          // tiene (puede traer Trafico + creador segun seleccion del modal). Asi el
+          // pase a Ventas los conserva (el front filtra Trafico y mantiene los que
+          // tengan puesto permitido, incluido Analista de Servicio al Cliente).
+          if (analistas.length > 0) {
+            const current = propuesta.id_asignado || '';
+            const currentIds = new Set(
+              current.split(',').map(s => s.trim()).filter(Boolean)
+            );
+            const currentNombres = (propuesta.asignado || '')
+              .split(',')
+              .map(s => s.trim())
+              .filter(Boolean);
+            const nuevosIds: string[] = [];
+            const nuevosNombres: string[] = [];
+            for (const a of analistas) {
+              const idStr = a.id.toString();
+              if (!currentIds.has(idStr)) {
+                nuevosIds.push(idStr);
+                nuevosNombres.push(a.nombre);
+                currentIds.add(idStr);
+              }
+            }
+            if (nuevosIds.length > 0) {
+              const mergedIds = [...current.split(',').map(s => s.trim()).filter(Boolean), ...nuevosIds].join(',');
+              const mergedNombres = [...currentNombres, ...nuevosNombres].join(', ');
+              await tx.propuesta.update({
+                where: { id: propuesta.id },
+                data: { id_asignado: mergedIds, asignado: mergedNombres },
+              });
+            }
+          }
         }
 
         // Create historial for solicitud
@@ -3411,6 +3710,14 @@ export class SolicitudesController {
       // Resumen de cambios (se llena dentro de la tx) para reusar en el correo.
       let cambiosResumen = 'datos generales';
 
+      // IDs de caras nuevas creadas en el bulk update, para auditar fuera del tx
+      // (hueco previo al caso Oral B — estas caras nacian sin registro en historial).
+      const nuevasCarasIds: number[] = [];
+      // Snapshot ANTES de caras que se ACTUALIZAN en sitio (id estable), para
+      // registrar los cambios (caras/inversion/tarifa/autorizacion…) fuera del tx.
+      // Bug Jos: "cambié caras y el historial solo decía del presupuesto".
+      const carasCambiadasBefore = new Map<number, import('../utils/historialCaras').CaraSnapshot>();
+
       await prisma.$transaction(async (tx) => {
         // Update solicitud
         await tx.solicitud.update({
@@ -3558,6 +3865,26 @@ export class SolicitudesController {
           }
           const idsToDelete = oldCaras.filter(oc => !claimedOldIds.has(oc.id)).map(oc => oc.id);
 
+          // Snapshot ANTES de las caras reclamadas (update en sitio) para diff
+          // post-tx vía registrarCambiosCaras (campos: caras, inversion, tarifa,
+          // autorizaciones, tipo, formato). Se arma desde oldCara en memoria (sin query).
+          for (const { oldCara } of carasToUpdate) {
+            carasCambiadasBefore.set(oldCara.id, {
+              id: oldCara.id,
+              caras: oldCara.caras,
+              bonificacion: oldCara.bonificacion != null ? Number(oldCara.bonificacion) : null,
+              costo: oldCara.costo != null ? Number(oldCara.costo) : null,
+              tarifa_publica: oldCara.tarifa_publica != null ? Number(oldCara.tarifa_publica) : null,
+              autorizacion_dg: oldCara.autorizacion_dg,
+              autorizacion_dcm: oldCara.autorizacion_dcm,
+              articulo: oldCara.articulo,
+              ciudad: oldCara.ciudad,
+              tipo: oldCara.tipo,
+              formato: oldCara.formato,
+              inicio_periodo: oldCara.inicio_periodo ?? null,
+            });
+          }
+
           // Log al historial ANTES de borrar (para que quede rastro).
           if (idsToDelete.length > 0) {
             const carasDeleted = oldCaras.filter(oc => idsToDelete.includes(oc.id));
@@ -3625,6 +3952,7 @@ export class SolicitudesController {
                 costo: cara.costo,
                 tarifa_publica: cara.tarifa_publica || 0,
                 articulo: cara.articulo || null,
+                sap_database: sap_database_upd,
               }, userId);
               autorizacion_dg = estadoResult.autorizacion_dg;
               autorizacion_dcm = estadoResult.autorizacion_dcm;
@@ -3681,6 +4009,8 @@ export class SolicitudesController {
                 autorizacion_dg,
                 autorizacion_dcm,
                 grupo_rt_bf: cara.grupo_rt_bf || null,
+                hora_inicio: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_inicio) : null,
+                hora_fin: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_fin) : null,
               },
             });
             if (cara.grupo_masivo_id) {
@@ -3717,6 +4047,8 @@ export class SolicitudesController {
                 autorizacion_dg,
                 autorizacion_dcm,
                 grupo_rt_bf: cara.grupo_rt_bf || null,
+                hora_inicio: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_inicio) : null,
+                hora_fin: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_fin) : null,
               },
             });
             // grupo_masivo_id (SQL crudo hasta regenerar Prisma client)
@@ -3727,6 +4059,7 @@ export class SolicitudesController {
               );
             }
             recreatedCaras.push(createdCara);
+            nuevasCarasIds.push(createdCara.id);
 
             // [APAGADO 2026-06-02] Auto-reserva circuito digital — el equipo
             // pidió tenerla deshabilitada (las asesoras reservan manualmente
@@ -3784,13 +4117,24 @@ export class SolicitudesController {
         if (descripcion !== solicitud.descripcion) addCambio('descripción', solicitud.descripcion, descripcion);
         if (razon_social !== solicitud.razon_social) addCambio('razón social', solicitud.razon_social, razon_social);
         if (marca_nombre !== solicitud.marca_nombre) addCambio('marca', solicitud.marca_nombre, marca_nombre);
-        if (presupuesto !== solicitud.presupuesto) addCambio('presupuesto', solicitud.presupuesto, presupuesto);
+        // Solo loguear presupuesto si el body mandó un valor explícito y distinto.
+        // Al editar SOLO caras el body no manda presupuesto (o lo manda vacío) y se
+        // recalcula server-side → antes salía el falso "presupuesto: 62000 → (vacío)" (bug Jos).
+        const presupuestoBody = presupuesto != null && String(presupuesto).trim() !== '' ? Number(presupuesto) : null;
+        if (presupuestoBody != null && !Number.isNaN(presupuestoBody) && presupuestoBody !== Number(solicitud.presupuesto || 0)) {
+          addCambio('presupuesto', solicitud.presupuesto, presupuestoBody);
+        }
         if (asignadosStr !== solicitud.asignado) addCambio('asignados', solicitud.asignado, asignadosStr);
         if (nombre_campania && cotizacion && nombre_campania !== cotizacion.nombre_campania) addCambio('nombre de campaña', cotizacion.nombre_campania, nombre_campania);
         if (fecha_inicio && cotizacion && new Date(fecha_inicio).getTime() !== cotizacion.fecha_inicio?.getTime()) addCambio('fecha inicio', cotizacion.fecha_inicio?.toISOString()?.split('T')[0], fecha_inicio);
         if (fecha_fin && cotizacion && new Date(fecha_fin).getTime() !== cotizacion.fecha_fin?.getTime()) addCambio('fecha fin', cotizacion.fecha_fin?.toISOString()?.split('T')[0], fecha_fin);
         if (notas !== solicitud.notas) addCambio('notas', solicitud.notas, notas);
-        if (archivo !== solicitud.archivo) addCambio('archivo', solicitud.archivo ? 'sí' : 'no', archivo ? 'sí' : 'no');
+        // Archivo: solo loguear si REALMENTE cambió. Tratar null/''/undefined como
+        // "sin archivo" y, si el body no lo manda (undefined), asumir que no cambió.
+        // Antes salía "archivo: no → no" en cada guardado (undefined vs null) — ruido (Jos).
+        const archivoPrev = solicitud.archivo || null;
+        const archivoNuevo = archivo === undefined ? archivoPrev : (archivo || null);
+        if (archivoNuevo !== archivoPrev) addCambio('archivo', archivoPrev ? 'sí' : 'no', archivoNuevo ? 'sí' : 'no');
 
         const cambiosStr = cambiosLabels.length > 0 ? cambiosLabels.join(', ') : 'datos generales';
         cambiosResumen = cambiosStr;
@@ -3866,6 +4210,38 @@ export class SolicitudesController {
         maxWait: 60000,
         timeout: 120000,
       });
+
+      // Audit historial 'Creación de circuito' por cada cara nueva creada en el bulk update
+      // (hueco previo al caso Oral B — pasaba silencioso para caras completas).
+      if (nuevasCarasIds.length > 0 && propuesta) {
+        try {
+          const { registrarCaraNueva } = await import('../utils/historialCaras');
+          for (const caraId of nuevasCarasIds) {
+            await registrarCaraNueva(propuesta.id, 'solicitud', userName, caraId);
+          }
+        } catch (err) {
+          console.error('[audit creación de circuito solicitud.update] fallo:', err);
+        }
+      }
+
+      // Audit historial 'Cambios de circuito' por cada cara ACTUALIZADA en sitio
+      // (bug Jos: cambiar caras en un circuito no dejaba rastro, solo salía el
+      // presupuesto). registrarCambiosCaras compara el before vs los valores ya
+      // commiteados y solo escribe si hubo cambios reales.
+      if (carasCambiadasBefore.size > 0 && propuesta) {
+        try {
+          const { registrarCambiosCaras } = await import('../utils/historialCaras');
+          await registrarCambiosCaras(
+            propuesta.id,
+            'solicitud',
+            userName,
+            carasCambiadasBefore,
+            Array.from(carasCambiadasBefore.keys()),
+          );
+        } catch (err) {
+          console.error('[audit cambios de circuito solicitud.update] fallo:', err);
+        }
+      }
 
       // Enviar correo
       const involucradosCorreo = new Set<number>();
@@ -3993,6 +4369,13 @@ export class SolicitudesController {
         autorizacion,
       });
 
+      // Blindar que solicitud.presupuesto quede igual a SUM(caras.costo) tras
+      // la edición (Jos 2026-11-10, ticket #516). El flujo de update ya hace
+      // `presupuesto: presupuesto || totalInversion`, pero al agregar/quitar
+      // caras individuales dentro del PUT el `presupuesto` recibido del body
+      // puede quedar desfasado. Este fire-and-forget lo normaliza al final.
+      void recalcularPresupuestoSolicitud(solicitud.id);
+
       // Emitir eventos WebSocket
       emitToSolicitudes(SOCKET_EVENTS.SOLICITUD_ACTUALIZADA, {
         solicitudId: solicitud.id,
@@ -4050,7 +4433,7 @@ export class SolicitudesController {
     try {
       console.log('[evaluarAutorizacion] Body recibido:', req.body);
       const userId = req.user?.userId;
-      const { ciudad, estado, formato, tipo, caras, bonificacion, costo, tarifa_publica, articulo } = req.body;
+      const { ciudad, estado, formato, tipo, caras, bonificacion, costo, tarifa_publica, articulo, sap_database } = req.body;
 
       // Validar datos requeridos
       if (!formato || caras === undefined || costo === undefined) {
@@ -4071,7 +4454,8 @@ export class SolicitudesController {
         bonificacion: Number(bonificacion) || 0,
         costo: Number(costo) || 0,
         tarifa_publica: Number(tarifa_publica) || 0,
-        articulo: articulo || null
+        articulo: articulo || null,
+        sap_database: sap_database || null,
       }, userId);
 
       res.json({
@@ -4287,67 +4671,6 @@ export class SolicitudesController {
     }
   }
 
-  // Feedback 2026-08-15: espejo DCM del filtro DG. Solo Gerente Comercial
-  // Aeropuerto (+ Admin/DEV) puede aprobar/rechazar el filtro DCM.
-  async aprobarFiltroDcm(req: AuthRequest, res: Response): Promise<void> {
-    try {
-      const tareaId = parseInt(req.params.tareaId);
-      const { comentario } = (req.body || {}) as { comentario?: string };
-      const userName = req.user?.nombre || 'Gerente Comercial Aeropuerto';
-      const userRol = req.user?.rol;
-      const rolesPermitidos = [
-        'Gerente Comercial Aeropuerto',
-        'Administrador',
-        'DEV',
-      ];
-      if (!userRol || !rolesPermitidos.includes(userRol)) {
-        res.status(403).json({ success: false, error: 'No tienes permiso para aprobar el filtro DCM' });
-        return;
-      }
-      if (isNaN(tareaId)) {
-        res.status(400).json({ success: false, error: 'tareaId invalido' });
-        return;
-      }
-      const result = await aprobarFiltroDcm(tareaId, userName, comentario);
-      res.json({ success: true, data: result });
-    } catch (error) {
-      console.error('Error aprobarFiltroDcm:', error);
-      const message = error instanceof Error ? error.message : 'Error al aprobar filtro DCM';
-      res.status(500).json({ success: false, error: message });
-    }
-  }
-
-  async rechazarFiltroDcm(req: AuthRequest, res: Response): Promise<void> {
-    try {
-      const tareaId = parseInt(req.params.tareaId);
-      const { motivo } = req.body as { motivo?: string };
-      const userName = req.user?.nombre || 'Gerente Comercial Aeropuerto';
-      const userRol = req.user?.rol;
-      const rolesPermitidos = [
-        'Gerente Comercial Aeropuerto',
-        'Administrador',
-        'DEV',
-      ];
-      if (!userRol || !rolesPermitidos.includes(userRol)) {
-        res.status(403).json({ success: false, error: 'No tienes permiso para rechazar el filtro DCM' });
-        return;
-      }
-      if (isNaN(tareaId)) {
-        res.status(400).json({ success: false, error: 'tareaId invalido' });
-        return;
-      }
-      if (!motivo || !motivo.trim()) {
-        res.status(400).json({ success: false, error: 'Motivo requerido' });
-        return;
-      }
-      const result = await rechazarFiltroDcmComoCorreccion(tareaId, userName, motivo.trim());
-      res.json({ success: true, data: result });
-    } catch (error) {
-      console.error('Error rechazarFiltroDcm:', error);
-      const message = error instanceof Error ? error.message : 'Error al rechazar filtro DCM';
-      res.status(500).json({ success: false, error: message });
-    }
-  }
 }
 
 export const solicitudesController = new SolicitudesController();

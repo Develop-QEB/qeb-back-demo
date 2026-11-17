@@ -62,6 +62,19 @@ model inventarios {
   mueble_chico         String?  @db.VarChar(10)
   isla_vip             String?  @db.VarChar(10)
   cto                  String?  @db.VarChar(20)
+  // Vigencia del bloqueo administrativo (No Disponible / Inhabilitado). Ver
+  // services/vigencia-bloqueo.service.ts. Todas nullables (cambio aditivo):
+  //  - bloqueo_tipo: clasificación pendiente de aplicar cuando el bloqueo está
+  //    PROGRAMADO (fecha_inicio futura). Ya aplicado, el tipo vive en `estatus`.
+  //  - bloqueo_fecha_inicio / bloqueo_fecha_fin: periodo de vigencia. fin NULL =
+  //    indefinido (se queda bloqueado hasta que alguien lo habilite a mano).
+  //  - bloqueo_usuario_id: quién bloqueó; recibe la tarea al cumplirse la vigencia.
+  //  - bloqueo_aviso_at: cuándo se creó esa tarea (idempotencia del job diario).
+  bloqueo_tipo         String?   @db.VarChar(50)
+  bloqueo_fecha_inicio DateTime? @db.Date
+  bloqueo_fecha_fin    DateTime? @db.Date
+  bloqueo_usuario_id   Int?
+  bloqueo_aviso_at     DateTime? @db.DateTime(0)
 
   @@index([archivos_id], map: "idx_archivos_id")
   // Indices aditivos para dashboard.controller.ts (getStats/getInventoryDetail):
@@ -189,9 +202,54 @@ model biblioteca_artes {
   created_at          DateTime @default(now()) @db.DateTime(0)
   updated_at          DateTime @default(now()) @db.DateTime(0)
 
+  stock               almacen_artes_stock?
+  movimientos         almacen_artes_movimientos[]
+
   @@unique([campania_id, archivo], map: "uniq_biblioteca_campania_archivo")
   @@index([campania_id], map: "idx_biblioteca_campania")
   @@index([tipo], map: "idx_biblioteca_tipo")
+}
+
+// Almacen Artes — stock consolidado por arte (feedback Jos 2026-11-05).
+// 1 fila por biblioteca_artes.id. "disponible" = inicial + recibida - instalada
+// - salidas_manuales. Se mantiene sincronizado por hooks automaticos en las
+// tareas de Recepcion e Instalacion, y por endpoints manuales.
+model almacen_artes_stock {
+  id                        Int      @id @default(autoincrement())
+  biblioteca_artes_id       Int      @unique
+  campania_id               Int
+  cantidad_inicial          Int      @default(0)
+  cantidad_recibida         Int      @default(0)
+  cantidad_instalada        Int      @default(0)
+  cantidad_salidas_manuales Int      @default(0)
+  updated_at                DateTime @default(now()) @updatedAt @db.DateTime(0)
+
+  biblioteca_arte           biblioteca_artes @relation(fields: [biblioteca_artes_id], references: [id], onDelete: Cascade)
+
+  @@index([campania_id], map: "idx_almacen_stock_campania")
+}
+
+// Log de movimientos del almacen de artes. Auditoria de entradas/salidas
+// para historial. Cantidad POSITIVA = entrada, NEGATIVA = salida.
+model almacen_artes_movimientos {
+  id                   Int      @id @default(autoincrement())
+  biblioteca_artes_id  Int
+  campania_id          Int
+  tipo                 String   @db.VarChar(40) // 'alta_inicial' | 'entrada_recepcion' | 'salida_instalacion' | 'entrada_manual' | 'salida_manual' | 'ajuste'
+  cantidad             Int
+  tarea_id             Int?
+  reserva_id           Int?
+  usuario_id           Int?
+  usuario_nombre       String?  @db.VarChar(255)
+  nota                 String?  @db.Text
+  fecha_hora           DateTime @default(now()) @db.DateTime(0)
+
+  biblioteca_arte      biblioteca_artes @relation(fields: [biblioteca_artes_id], references: [id], onDelete: Cascade)
+
+  @@index([biblioteca_artes_id], map: "idx_mov_biblioteca")
+  @@index([campania_id], map: "idx_mov_campania")
+  @@index([tipo], map: "idx_mov_tipo")
+  @@index([fecha_hora], map: "idx_mov_fecha")
 }
 
 model cliente {
@@ -313,6 +371,10 @@ model imagenes_digitales {
   // los artes cargados en el mismo batch. Null cuando el modal se usa en modo
   // Versionado (comportamiento tradicional por-arte).
   nombre_generico    String?  @db.VarChar(255)
+  // Estatus del flujo de operaciones (Pendiente / Programado / Recibido /
+  // Instalado / Finalizado). Jos 2026-10-12 pidio restablecerlo al perderlo
+  // en el db push de la columna enlace_externo.
+  estatus_operaciones String?  @db.VarChar(500)
 
   @@index([id_reserva], map: "idx_id_reserva")
 }
@@ -330,6 +392,9 @@ model artes_tradicionales {
   // Modo Genérico del modal Asignar Arte: valor único compartido por todos
   // los artes cargados en el mismo batch. Null en modo Versionado.
   nombre_generico String?  @db.VarChar(255)
+  // Estatus del flujo de operaciones (ver imagenes_digitales). Jos
+  // 2026-10-12 pidió restablecerlo tras perderlo en db push.
+  estatus_operaciones String? @db.VarChar(500)
 
   @@index([id_reserva], map: "idx_at_id_reserva")
 }
@@ -350,10 +415,19 @@ model pruebas_color {
   reserva_id        Int?
   archivo           String    @db.VarChar(500)
   archivo_data      String?   @db.LongText // base64 opcional (Spaces si aplica)
+  // Jos 2026-10-12: link externo opcional (Drive, Dropbox, WeTransfer, etc.).
+  // El analista puede subir archivo Y pegar link; al menos uno debe existir.
+  enlace_externo    String?   @db.VarChar(1000)
   nombre_arte       String?   @db.VarChar(255)
   notas             String?   @db.Text
   // estatus: 'solicitada' | 'enviada_proveedor' | 'aprobada' | 'rechazada'
   estatus           String    @default("solicitada") @db.VarChar(50)
+  // Jos 2026-10-23: el modulo se expande a "Revision de Artes Anticipada" con
+  // dos flujos. 'prueba_color' = flujo original (NO vincula a biblioteca al
+  // aprobar). 'revision_anticipada' = nuevo flujo (SI vincula arte aprobado a
+  // biblioteca con badge "RA vN"). Al eliminar una revision_anticipada aprobada
+  // se borra tambien el arte de la biblioteca.
+  tipo              String    @default("prueba_color") @db.VarChar(25)
   version           Int       @default(1)
   created_by        Int
   created_by_nombre String    @db.VarChar(255)
@@ -366,6 +440,7 @@ model pruebas_color {
   @@index([sc_id])
   @@index([reserva_id])
   @@index([estatus])
+  @@index([tipo, propuesta_id], map: "idx_tipo_propuesta")
 }
 
 // Filtro Autorizacion "Quitar Posteo" — comercial pide desposteo de un APS
@@ -587,6 +662,11 @@ model solicitudCaras {
   cortesia             Int?     @default(0)
   grupo_rt_bf          Int?
   grupo_masivo_id      Int?
+  // Horario diario (solo circuitos DIGITALES en periodo mensual): franja
+  // "HH:MM" que aplica a todos los dias del rango inicio_periodo..fin_periodo.
+  // NULL = sin horario (tradicional / no aplica). Feature "Horario inicio/fin - Digital".
+  hora_inicio          String?  @db.VarChar(5)
+  hora_fin             String?  @db.VarChar(5)
 
   @@index([idquote])
   @@index([inicio_periodo, fin_periodo], map: "idx_periodos")
@@ -976,4 +1056,89 @@ model auditoria_reorganizacion_ocupacion {
 enum proveedores_estado {
   activo
   inactivo
+}
+
+// Versionado de circuitos completados (Vista Compartir). Se crea con
+// scripts/add_tabla_circuito_completado.cjs; el codigo la usa via SQL crudo
+// (src/services/circuito-completado.service.ts), asi que no depende de que el
+// cliente Prisma este regenerado.
+model circuito_completado {
+  id                 Int      @id @default(autoincrement())
+  solicitud_caras_id Int
+  idquote            String   @db.VarChar(255)
+  version            Int
+  fecha_completado   DateTime @default(now()) @db.DateTime(0)
+  caras_esperadas    Int
+  total_reservas     Int
+  /// createReservas | toggleReserva | createCara | updateCara | lectura-compartir | backfill
+  origen             String?  @db.VarChar(50)
+  usuario_id         Int?
+  usuario_nombre     String?  @db.VarChar(255)
+
+  @@unique([solicitud_caras_id, version], map: "uq_cc_sc_version")
+  @@index([idquote], map: "idx_cc_idquote")
+}
+
+/// La "foto": reservas que integraban el circuito al completarse.
+model circuito_completado_reserva {
+  id                    Int     @id @default(autoincrement())
+  completado_id         Int
+  reserva_id            Int
+  espacio_inventario_id Int
+  inventario_id         Int?
+  estatus               String? @db.VarChar(255)
+
+  @@index([completado_id], map: "idx_ccr_completado")
+  @@index([reserva_id], map: "idx_ccr_reserva")
+}
+
+/// Foto del pase a ventas: reservas que CRUZARON de la propuesta a la campaña
+/// al aprobar. Lo que aparezca luego en la campaña y no este aqui = agregado
+/// dentro de la campaña (pase a ventas incompleto). Se crea con
+/// scripts/add_tabla_pase_ventas_reserva.cjs; el codigo la usa via SQL crudo.
+model pase_ventas_reserva {
+  id                    Int      @id @default(autoincrement())
+  propuesta_id          Int
+  campania_id           Int?
+  reserva_id            Int
+  solicitud_caras_id    Int?
+  espacio_inventario_id Int?
+  inventario_id         Int?
+  estatus               String?  @db.VarChar(255)
+  fecha_pase            DateTime @default(now()) @db.DateTime(0)
+  /// 'aprobacion' (exacto) | 'backfill' (aproximado por fecha)
+  origen                String?  @db.VarChar(20)
+
+  @@unique([reserva_id], map: "uq_pvr_reserva")
+  @@index([propuesta_id], map: "idx_pvr_propuesta")
+}
+
+/// Capas de puntos de interes / poligonos KML con las que Trafico armo un
+/// circuito en el Buscador de Formatos (conservar cerca de / excluir dentro
+/// de). Se muestran como capas activables en la Vista Compartir (interna y
+/// publica). Ancla = solicitud_caras_id; idquote (= propuesta.id) va
+/// denormalizado. Se crea con scripts/add_tabla_capa_mapa.cjs; el codigo la
+/// usa via SQL crudo (capas-mapa.service.ts).
+model capa_mapa {
+  id                 Int       @id @default(autoincrement())
+  solicitud_caras_id Int
+  idquote            String    @db.VarChar(255)
+  nombre             String    @db.VarChar(255)
+  /// 'incluir' | 'excluir'
+  modo               String    @db.VarChar(10)
+  /// 'poi' | 'custom' | 'address' | 'kml' | 'mixto'
+  origen             String    @db.VarChar(10)
+  /// JSON {pines:[{lat,lng,name,range}], poligonos:[{name,paths:[{lat,lng}]}]}
+  geometria          String    @db.LongText
+  archivo_url        String?   @db.VarChar(500)
+  visible_cliente    Boolean   @default(true)
+  total_pines        Int       @default(0)
+  total_poligonos    Int       @default(0)
+  creado_por         Int?
+  creado_por_nombre  String?   @db.VarChar(255)
+  created_at         DateTime  @default(now()) @db.DateTime(0)
+  deleted_at         DateTime? @db.DateTime(0)
+
+  @@index([solicitud_caras_id, deleted_at], map: "idx_capa_sc")
+  @@index([idquote, deleted_at], map: "idx_capa_idquote")
 }

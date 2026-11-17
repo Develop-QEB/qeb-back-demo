@@ -2,6 +2,9 @@ import { Response } from 'express';
 import prisma from '../utils/prisma';
 import { AuthRequest } from '../types';
 import { cache, CACHE_TTL, CACHE_KEYS } from '../utils/cache';
+import { ESTATUS_INVENTARIO_BLOQUEO_SQL, esInventarioBloqueado } from '../services/inventario-bloqueo.service';
+import { esArticuloBfCf } from '../utils/bonifCara';
+import { computePosteoStats } from '../services/posteo-stats.service';
 
 // Convierte un valor de query (string, string[], undefined) a array limpio
 // Soporta tanto formato CSV ("a,b,c") como repetido (?x=a&x=b)
@@ -31,6 +34,8 @@ export type InventoryDetailParams = {
   nses: string[];
   tipos: string[];
   micromacro: string; // '' | 'excluir' | 'solo' (circuito Mi Macro Periférico)
+  /** Detalle de UNA pieza (tarjeta del pin en el mapa del dashboard). */
+  inventarioId: number | null;
   catorcena_id: string | undefined;
   fecha_inicio: string | undefined;
   fecha_fin: string | undefined;
@@ -92,10 +97,13 @@ function parseInventoryDetailParams(req: AuthRequest): InventoryDetailParams {
     nses: toMultiValue(req.query.nse),
     tipos: toMultiValue(req.query.tipo),
     micromacro: (req.query.micromacro as string) || '',
+    inventarioId: req.query.inventario_id ? parseInt(req.query.inventario_id as string) || null : null,
     catorcena_id: catorcena_id as string | undefined,
     fecha_inicio: fecha_inicio as string | undefined,
     fecha_fin: fecha_fin as string | undefined,
-    estatusFiltro: estatusFiltro as string | undefined,
+    // 'Bloqueado' es el valor wire del estatus efectivo (agrupa No Disponible/
+    // Bloqueado/Inhabilitado). Se acepta 'No Disponible' como alias del filtro.
+    estatusFiltro: estatusFiltro === 'No Disponible' ? 'Bloqueado' : (estatusFiltro as string | undefined),
     pageNum,
     limitNum,
     skip: (pageNum - 1) * limitNum,
@@ -170,6 +178,8 @@ type SolicitudSharedInfo = {
   marca: string | null;
   cliente: string | null;
   agencia: string | null;
+  /** Articulo del circuito (RT/BF/CF/CT/IN...), para el desglose de vendidos. */
+  articulo: string | null;
 };
 type EnrichmentContext = {
   // Info compartida por solicitudCaras_id (marca, cuic, cliente, etc — mismos
@@ -198,7 +208,7 @@ async function buildEnrichmentContext(sources: EnrichmentSource[]): Promise<Enri
   const solicitudCarasIds = [...new Set(sources.map(s => s.top_solicitudCaras_id).filter((id): id is number => !!id))];
   const solicitudCarasList = solicitudCarasIds.length > 0 ? await prisma.solicitudCaras.findMany({
     where: { id: { in: solicitudCarasIds } },
-    select: { id: true, idquote: true },
+    select: { id: true, idquote: true, articulo: true },
   }) : [];
   const idquoteValues = solicitudCarasList
     .map(sc => parseInt(sc.idquote || ''))
@@ -274,6 +284,7 @@ async function buildEnrichmentContext(sources: EnrichmentSource[]): Promise<Enri
         marca: solInfo?.marca || null,
         cliente: solInfo?.cliente || null,
         agencia: solInfo?.agencia || null,
+        articulo: sc.articulo || null,
       }];
     })
   );
@@ -288,13 +299,72 @@ async function buildEnrichmentContext(sources: EnrichmentSource[]): Promise<Enri
 }
 
 // Traduce ?estatus=X al set de valores efectivos que deben matchear en la
-// respuesta. Mismo mapeo que tiene el .filter() del codigo legacy — cambiarlo
-// aca rompe el deep-diff.
+// respuesta. 'Sin Arte' se agrego al set de Vendido para cuadrar con el KPI
+// de getStats (que siempre conto Sin Arte como vendido); el legacy de
+// validacion no lo tiene, asi que el deep-diff diferira en ese caso.
 function expandEstatusFilter(estatusFiltro: string | undefined): string[] | null {
   if (!estatusFiltro) return null;
   if (estatusFiltro === 'Reservado') return ['Reservado', 'Bonificado'];
-  if (estatusFiltro === 'Vendido') return ['Vendido', 'Vendido bonificado', 'Con Arte'];
+  if (estatusFiltro === 'Vendido') return ['Vendido', 'Vendido bonificado', 'Con Arte', 'Sin Arte'];
   return [estatusFiltro];
+}
+
+// ---------- Formato efectivo ----------
+// Hay piezas cuyo tipo_de_mueble es OTRO formato del catalogo (p.ej. mueble
+// 'PARABUS' con tipo_de_mueble 'BOLERO' o 'MULTISERVICIO'). Para el usuario
+// esas piezas SON boleros/multiservicios: desmarcar BOLERO en el filtro de
+// Formato debe sacarlas aunque su mueble diga PARABUS. El "formato efectivo"
+// es tipo_de_mueble cuando este es un formato del catalogo, y mueble si no
+// (los sub-tipos tipo 'DANUBIO' o 'MI MACRO PERIFERICO' no cambian nada).
+async function getCatalogoFormatos(): Promise<string[]> {
+  return cache.getOrSet('dashboard:catalogo-formatos', async () => {
+    const rows = await prisma.inventarios.findMany({
+      select: { mueble: true },
+      distinct: ['mueble'],
+      where: { mueble: { not: null } },
+    });
+    return rows.map((r) => r.mueble!).filter(Boolean);
+  }, CACHE_TTL.FILTER_OPTIONS);
+}
+
+function formatoEfectivo(
+  mueble: string | null,
+  tipoDeMueble: string | null,
+  catalogo: Set<string>,
+): string | null {
+  return tipoDeMueble && catalogo.has(tipoDeMueble) ? tipoDeMueble : mueble;
+}
+
+/** Clausula Prisma equivalente a `formatoEfectivo IN (formatos)`. */
+function formatoEfectivoWhere(formatos: string[], catalogo: string[]): Record<string, unknown> {
+  return {
+    OR: [
+      { tipo_de_mueble: { in: formatos } },
+      {
+        AND: [
+          { mueble: { in: formatos } },
+          // tipo null o fuera del catalogo -> el formato lo decide el mueble.
+          { OR: [{ tipo_de_mueble: null }, { NOT: { tipo_de_mueble: { in: catalogo } } }] },
+        ],
+      },
+    ],
+  };
+}
+
+// ---------- Desglose de vendidos ----------
+// En la tabla del dashboard una pieza vendida no se muestra como
+// 'Vendido'/'Vendido bonificado' sino por su TIPO DE VENTA, derivado del
+// prefijo del articulo del circuito (misma convencion que propuestas y
+// campañas): IN=Intercambio, CT=Cortesia, BF/CF=Bonificado, resto Renta.
+const ESTATUS_VENDIDO_SET = new Set(['Vendido', 'Vendido bonificado', 'Con Arte', 'Sin Arte']);
+
+function tipoVentaVendido(estatusEfectivo: string, articulo: string | null | undefined): string {
+  const a = (articulo || '').toUpperCase();
+  if (a.startsWith('IN')) return 'Intercambio';
+  if (a.startsWith('CT')) return 'Cortesía';
+  if (esArticuloBfCf(a)) return 'Bonificado';
+  if (estatusEfectivo === 'Vendido bonificado') return 'Bonificado';
+  return 'Renta';
 }
 
 export class DashboardController {
@@ -320,6 +390,11 @@ export class DashboardController {
       );
 
       const data = await cache.getOrSet(cacheKey, async () => {
+      // Catalogo de formatos (muebles distinct) para resolver formato efectivo
+      // tanto en el filtro como en la grafica "Por Mueble".
+      const catalogoFormatos = await getCatalogoFormatos();
+      const catalogoSet = new Set(catalogoFormatos);
+
       // Construir filtro base para inventarios
       const inventarioWhere: Record<string, unknown> = {};
 
@@ -329,8 +404,9 @@ export class DashboardController {
       const ciudadClause = multiClause(ciudades);
       if (ciudadClause !== undefined) inventarioWhere.plaza = ciudadClause;
 
-      const formatoClause = multiClause(formatos);
-      if (formatoClause !== undefined) inventarioWhere.mueble = formatoClause;
+      // Formato: por formato EFECTIVO (tipo_de_mueble si es un formato del
+      // catalogo, mueble si no) — ver formatoEfectivoWhere.
+      if (formatos.length > 0) Object.assign(inventarioWhere, formatoEfectivoWhere(formatos, catalogoFormatos));
 
       const nseClause = multiClause(nses);
       if (nseClause !== undefined) inventarioWhere.nivel_socioeconomico = nseClause;
@@ -351,6 +427,7 @@ export class DashboardController {
         select: {
           id: true,
           mueble: true,
+          tipo_de_mueble: true,
           municipio: true,
           plaza: true,
           estado: true,
@@ -415,6 +492,7 @@ export class DashboardController {
         select: {
           inventario_id: true,
           estatus: true,
+          solicitudCaras_id: true,
         },
       });
 
@@ -441,10 +519,13 @@ export class DashboardController {
         }
       });
 
-      // Estatus efectivo: Bloqueado del inventario manda sobre cualquier reserva,
-      // luego prevalece el estatus de reserva (Vendido/Reservado/etc), default Disponible
+      // Estatus efectivo: el bloqueo administrativo del inventario manda sobre
+      // cualquier reserva, luego prevalece el estatus de reserva (Vendido/Reservado/
+      // etc), default Disponible. 'No Disponible'/'Bloqueado'/'Inhabilitado' se
+      // agrupan bajo el valor wire 'Bloqueado' (mismo KPI; el front lo etiqueta
+      // "No Disponible").
       const getEstatusEfectivo = (inv: { id: number; estatus: string | null }): string => {
-        if (inv.estatus === 'Bloqueado') return 'Bloqueado';
+        if (esInventarioBloqueado(inv.estatus)) return 'Bloqueado';
         return inventarioEstatus[inv.id] || 'Disponible';
       };
 
@@ -493,6 +574,19 @@ export class DashboardController {
           .sort((a, b) => b.cantidad - a.cantidad);
       };
 
+      // "Por Mueble" agrupa por formato EFECTIVO para cuadrar con el filtro de
+      // Formato (una pieza PARABUS/BOLERO cuenta como BOLERO).
+      const calcularDistribucionFormato = (): Array<{ nombre: string; cantidad: number }> => {
+        const conteo: Record<string, number> = {};
+        inventariosBase.forEach((inv) => {
+          const valor = formatoEfectivo(inv.mueble, inv.tipo_de_mueble, catalogoSet);
+          if (valor) conteo[valor] = (conteo[valor] || 0) + 1;
+        });
+        return Object.entries(conteo)
+          .map(([nombre, cantidad]) => ({ nombre, cantidad }))
+          .sort((a, b) => b.cantidad - a.cantidad);
+      };
+
       const calcularDistribucionTipo = (estatusFiltro?: string): Array<{ nombre: string; cantidad: number }> => {
         const conteo: Record<string, number> = {};
 
@@ -523,7 +617,7 @@ export class DashboardController {
             bloqueados,
           },
           graficas: {
-            porMueble: calcularDistribucion('mueble'),
+            porMueble: calcularDistribucionFormato(),
             porTipo: calcularDistribucionTipo(),
             porMunicipio: calcularDistribucion('municipio'),
             porPlaza: calcularDistribucion('plaza'),
@@ -563,6 +657,10 @@ export class DashboardController {
       const cacheKey = `dashboard:stats-estatus:${JSON.stringify({ estatus_filtro, estados, ciudades, formatos, nses, tipos, micromacro, catorcena_id, fecha_inicio, fecha_fin })}`;
 
       const data = await cache.getOrSet(cacheKey, async () => {
+      // Catalogo para formato efectivo (mismo criterio que getStats).
+      const catalogoFormatos = await getCatalogoFormatos();
+      const catalogoSet = new Set(catalogoFormatos);
+
       // Construir filtro base para inventarios
       const inventarioWhere: Record<string, unknown> = {};
 
@@ -572,8 +670,7 @@ export class DashboardController {
       const ciudadClause = multiClause(ciudades);
       if (ciudadClause !== undefined) inventarioWhere.plaza = ciudadClause;
 
-      const formatoClause = multiClause(formatos);
-      if (formatoClause !== undefined) inventarioWhere.mueble = formatoClause;
+      if (formatos.length > 0) Object.assign(inventarioWhere, formatoEfectivoWhere(formatos, catalogoFormatos));
 
       const nseClause = multiClause(nses);
       if (nseClause !== undefined) inventarioWhere.nivel_socioeconomico = nseClause;
@@ -589,6 +686,7 @@ export class DashboardController {
         select: {
           id: true,
           mueble: true,
+          tipo_de_mueble: true,
           municipio: true,
           plaza: true,
           estado: true,
@@ -650,6 +748,7 @@ export class DashboardController {
         select: {
           inventario_id: true,
           estatus: true,
+          solicitudCaras_id: true,
         },
       });
 
@@ -678,7 +777,7 @@ export class DashboardController {
       // Filtrar inventarios por estatus seleccionado
       // Bloqueado del inventario manda sobre cualquier reserva
       const inventariosFiltrados = inventariosBase.filter((inv) => {
-        const est = inv.estatus === 'Bloqueado'
+        const est = esInventarioBloqueado(inv.estatus)
           ? 'Bloqueado'
           : inventarioEstatus[inv.id] || 'Disponible';
 
@@ -690,29 +789,103 @@ export class DashboardController {
         return est === estatus_filtro;
       });
 
+      // ---------- Monto vendido (solo con filtro 'Vendido') ----------
+      // Monto de una pieza vendida = costo de su circuito (solicitudCaras.costo,
+      // prorrateado por los días que el circuito solapa con el periodo — misma
+      // fórmula que la inversión del listado de campañas y que el posteo)
+      // repartido en partes iguales entre las caras vivas del circuito. Así la
+      // suma por plaza/mueble/tipo cuadra con el total, y con el monto del
+      // posteo cuando el circuito está vendido completo. Si una pieza tiene
+      // varias reservas vendidas en el periodo (rango manual de varias
+      // catorcenas), suma la parte de cada una.
+      const conMonto = estatus_filtro === 'Vendido';
+      const montoByInventario = new Map<number, number>();
+      let montoVendidoTotal = 0;
+      if (conMonto) {
+        const filtradosIds = new Set(inventariosFiltrados.map((i) => i.id));
+        const vendidas = reservas.filter((r) => {
+          if (!ESTATUS_VENDIDO_SET.has(r.estatus)) return false;
+          const invId = espacioToInventario.get(r.inventario_id);
+          return invId !== undefined && filtradosIds.has(invId);
+        });
+        const scIds = Array.from(new Set(vendidas.map((r) => r.solicitudCaras_id)));
+        if (scIds.length > 0) {
+          const [scRows, carasRows] = await Promise.all([
+            prisma.solicitudCaras.findMany({
+              where: { id: { in: scIds } },
+              select: { id: true, costo: true, inicio_periodo: true, fin_periodo: true },
+            }),
+            prisma.reservas.groupBy({
+              by: ['solicitudCaras_id'],
+              where: { solicitudCaras_id: { in: scIds }, deleted_at: null },
+              _count: { _all: true },
+            }),
+          ]);
+          const carasBySc = new Map(carasRows.map((r) => [r.solicitudCaras_id, r._count._all]));
+          const DAY_MS = 86_400_000;
+          // Equivalente a DATEDIFF(b, a) + 1 (fechas a medianoche UTC).
+          const dias = (a: Date, b: Date) => Math.round((b.getTime() - a.getTime()) / DAY_MS) + 1;
+          const montoPorCara = new Map<number, number>();
+          for (const sc of scRows) {
+            const costo = Number(sc.costo) || 0;
+            let factor = 1;
+            if (fechaInicio && fechaFin) {
+              const ini = sc.inicio_periodo > fechaInicio ? sc.inicio_periodo : fechaInicio;
+              const fin = sc.fin_periodo < fechaFin ? sc.fin_periodo : fechaFin;
+              const totalDias = dias(sc.inicio_periodo, sc.fin_periodo);
+              factor = totalDias > 0 ? Math.max(0, dias(ini, fin)) / totalDias : 0;
+            }
+            const caras = carasBySc.get(sc.id) || 0;
+            montoPorCara.set(sc.id, caras > 0 ? (costo * factor) / caras : 0);
+          }
+          for (const r of vendidas) {
+            const invId = espacioToInventario.get(r.inventario_id) as number;
+            const m = montoPorCara.get(r.solicitudCaras_id) || 0;
+            montoByInventario.set(invId, (montoByInventario.get(invId) || 0) + m);
+            montoVendidoTotal += m;
+          }
+        }
+      }
+      const round2 = (n: number) => Math.round(n * 100) / 100;
+
+      type Bucket = { nombre: string; cantidad: number; monto?: number };
+      const toBuckets = (conteo: Record<string, { cantidad: number; monto: number }>): Bucket[] =>
+        Object.entries(conteo)
+          .map(([nombre, v]) => (conMonto
+            ? { nombre, cantidad: v.cantidad, monto: round2(v.monto) }
+            : { nombre, cantidad: v.cantidad }))
+          .sort((a, b) => b.cantidad - a.cantidad);
+      const acumular = (conteo: Record<string, { cantidad: number; monto: number }>, valor: string | null, invId: number) => {
+        if (!valor) return;
+        const b = conteo[valor] || (conteo[valor] = { cantidad: 0, monto: 0 });
+        b.cantidad += 1;
+        b.monto += montoByInventario.get(invId) || 0;
+      };
+
       // Calcular distribuciones solo para el estatus filtrado
       const calcularDistribucion = (
         campo: keyof (typeof inventariosFiltrados)[0]
-      ): Array<{ nombre: string; cantidad: number }> => {
-        const conteo: Record<string, number> = {};
+      ): Bucket[] => {
+        const conteo: Record<string, { cantidad: number; monto: number }> = {};
+        inventariosFiltrados.forEach((inv) => acumular(conteo, inv[campo] as string, inv.id));
+        return toBuckets(conteo);
+      };
 
-        inventariosFiltrados.forEach((inv) => {
-          const valor = inv[campo] as string;
-          if (valor) {
-            conteo[valor] = (conteo[valor] || 0) + 1;
-          }
-        });
-
-        return Object.entries(conteo)
-          .map(([nombre, cantidad]) => ({ nombre, cantidad }))
-          .sort((a, b) => b.cantidad - a.cantidad);
+      // "Por Mueble" por formato efectivo, igual que getStats.
+      const porMuebleEfectivo = (): Bucket[] => {
+        const conteo: Record<string, { cantidad: number; monto: number }> = {};
+        inventariosFiltrados.forEach((inv) =>
+          acumular(conteo, formatoEfectivo(inv.mueble, inv.tipo_de_mueble, catalogoSet), inv.id));
+        return toBuckets(conteo);
       };
 
       return {
           total: inventariosFiltrados.length,
           estatus: estatus_filtro,
+          // Solo con filtro 'Vendido': $ de lo vendido en el periodo mostrado.
+          ...(conMonto ? { montoVendido: round2(montoVendidoTotal) } : {}),
           graficas: {
-            porMueble: calcularDistribucion('mueble'),
+            porMueble: porMuebleEfectivo(),
             porTipo: calcularDistribucion('tradicional_digital'),
             porMunicipio: calcularDistribucion('municipio'),
             porPlaza: calcularDistribucion('plaza'),
@@ -981,33 +1154,12 @@ export class DashboardController {
   }
 
   // Widget: estado de POST a SAP (cached 10min). Cuenta a nivel CIRCUITO
-  // (fila de solicitudCaras): una campaña puede tener unos circuitos ya
-  // posteados y otros no, y cada circuito cae en su propio bucket con su monto.
-  // Definiciones (misma regla de "posted" que CampanaDetailPage y el reporte
-  // de catorcena en campanas.controller, pero por circuito):
-  //   - Universo: circuitos de campañas con status != 'inactiva' (las
-  //     'inactiva' son propuestas no aprobadas — no aplican a POST).
-  //   - Circuito posteado: posted_to_sap = 1 (marca manual de campaña
-  //     completa), o todos los APS del circuito (reservas.APS de sus reservas)
-  //     están en posted_aps. Circuito sin APS asignados cuenta como PENDIENTE.
-  //   - Monto: solicitudCaras.costo (misma fuente que la inversión del listado
-  //     de campañas), prorrateado por días de solape cuando hay periodo activo.
-  // Respeta el filtro de periodo del dashboard (catorcena_id o fecha_inicio/
-  // fecha_fin) por solape de fechas de campaña y de circuito, y también los
-  // filtros de inventario (estado/plaza/formato/nse/tipo).
-  //
-  // Filtros de inventario: la plaza vive en `inventarios`, dos saltos abajo del
-  // circuito (sc -> reservas -> inventarios), y un circuito puede tener caras en
-  // varias plazas (~26% de los circuitos; hay uno que toca 9). Por eso el MONTO
-  // se prorratea por caras: un circuito de 10 caras con 6 en GDL aporta 6/10 de
-  // su costo al filtrar por GDL. Así la suma de todas las plazas cuadra con el
-  // total sin filtro. El CONTEO en cambio no se parte — el circuito cuenta
-  // entero en cada plaza que toca — así que los conteos por plaza sí suman más
-  // que el total sin filtro; es intencional, no un error de cuadre.
-  //
-  // Un circuito sin reservas vivas no es atribuible a ninguna plaza, así que
-  // queda fuera en cuanto hay algún filtro de inventario activo (sin filtros
-  // sigue contando completo, como antes).
+  // (fila de solicitudCaras). Toda la lógica (regla de "posted", prorrateo
+  // por periodo y por caras bajo filtros de inventario) vive en
+  // services/posteo-stats.service.ts, compartida con /campanas/stats.
+  // Universo: campañas con status != 'inactiva'. Respeta el periodo del
+  // dashboard (catorcena_id o fecha_inicio/fecha_fin) y los filtros de
+  // inventario (estado/plaza/formato/nse/tipo).
   async getPosteoStats(req: AuthRequest, res: Response): Promise<void> {
     try {
       const { catorcena_id, fecha_inicio, fecha_fin } = req.query;
@@ -1032,191 +1184,10 @@ export class DashboardController {
           ff = new Date(fecha_fin as string);
         }
 
-        const periodoActivo = !!(fi && ff);
-
-        // Solape de periodo: la campaña se toca con el rango si empieza antes de
-        // que el rango termine y termina después de que el rango empiece.
-        const periodoClause = periodoActivo ? 'AND c.fecha_inicio <= ? AND c.fecha_fin >= ?' : '';
-        const periodoParams = periodoActivo ? [ff, fi] : [];
-
-        // Circuitos (filas de solicitudCaras) de campañas activas, con monto
-        // prorrateado por los días que solapan con el rango (misma fórmula que
-        // el listado de campañas → así el $ del dashboard cuadra con lo que se
-        // ve por catorcena). Sin periodo, el costo completo del circuito.
-        const circuitosSql = periodoActivo
-          ? `
-            SELECT c.id AS campania_id, sc.id AS sc_id,
-                   sc.costo
-                   * (DATEDIFF(LEAST(sc.fin_periodo, ?), GREATEST(sc.inicio_periodo, ?)) + 1)
-                   / (DATEDIFF(sc.fin_periodo, sc.inicio_periodo) + 1) AS monto
-            FROM campania c
-            INNER JOIN cotizacion cot ON cot.id = c.cotizacion_id
-            INNER JOIN solicitudCaras sc
-              ON sc.idquote = CAST(cot.id_propuesta AS CHAR) COLLATE utf8mb4_unicode_ci
-            WHERE c.status != 'inactiva'
-              AND c.fecha_inicio <= ? AND c.fecha_fin >= ?
-              AND sc.inicio_periodo <= ? AND sc.fin_periodo >= ?
-            `
-          : `
-            SELECT c.id AS campania_id, sc.id AS sc_id, sc.costo AS monto
-            FROM campania c
-            INNER JOIN cotizacion cot ON cot.id = c.cotizacion_id
-            INNER JOIN solicitudCaras sc
-              ON sc.idquote = CAST(cot.id_propuesta AS CHAR) COLLATE utf8mb4_unicode_ci
-            WHERE c.status != 'inactiva'
-            `;
-        const circuitosParams = periodoActivo ? [ff, fi, ff, fi, ff, fi] : [];
-
-        type CircuitoRow = { campania_id: number; sc_id: number; monto: number };
-        type ApsRow = { sc_id: number; aps: number };
-        const [circuitos, apsRows, campRows, postedApsRows] = await Promise.all([
-          prisma.$queryRawUnsafe<CircuitoRow[]>(circuitosSql, ...circuitosParams),
-          // APS de cada circuito (reservas.APS de sus reservas). Contra esto se
-          // compara posted_aps para saber si el circuito ya se posteó.
-          prisma.$queryRawUnsafe<ApsRow[]>(
-            `
-            SELECT sc.id AS sc_id, rsv.APS AS aps
-            FROM campania c
-            INNER JOIN cotizacion cot ON cot.id = c.cotizacion_id
-            INNER JOIN solicitudCaras sc
-              ON sc.idquote = CAST(cot.id_propuesta AS CHAR) COLLATE utf8mb4_unicode_ci
-            INNER JOIN reservas rsv ON rsv.solicitudCaras_id = sc.id
-            WHERE c.status != 'inactiva'
-              AND rsv.deleted_at IS NULL
-              AND rsv.APS IS NOT NULL
-              ${periodoClause}
-            GROUP BY sc.id, rsv.APS
-            `,
-            ...periodoParams,
-          ),
-          // posted_to_sap por campaña (columna estable, sin catch).
-          prisma.$queryRawUnsafe<{ id: number; posted_to_sap: number | null }[]>(
-            `SELECT c.id AS id, c.posted_to_sap AS posted_to_sap
-             FROM campania c
-             WHERE c.status != 'inactiva'
-               ${periodoClause}`,
-            ...periodoParams,
-          ),
-          // posted_aps en query aparte con catch: la columna puede no existir
-          // en producción (mismo patrón que campanas.controller).
-          prisma.$queryRawUnsafe<{ id: number; posted_aps: string | null }[]>(
-            `SELECT c.id AS id, c.posted_aps AS posted_aps
-             FROM campania c
-             WHERE c.status != 'inactiva'
-               ${periodoClause}`,
-            ...periodoParams,
-          ).catch(() => [] as { id: number; posted_aps: string | null }[]),
-        ]);
-
-        // Peso de cada circuito bajo los filtros de inventario: fracción de sus
-        // caras vivas que cae dentro del filtro (6 de 10 caras en GDL -> 0.6).
-        // Sin filtros activos no se consulta nada y todos los circuitos pesan 1.
-        const filtroParts: string[] = [];
-        const filtroVals: string[] = [];
-        const addIn = (col: string, values: string[]) => {
-          if (values.length === 0) return;
-          filtroParts.push(
-            values.length === 1 ? `${col} = ?` : `${col} IN (${values.map(() => '?').join(',')})`,
-          );
-          filtroVals.push(...values);
-        };
-        addIn('i.estado', estados);
-        addIn('i.plaza', ciudades);
-        addIn('i.mueble', formatos);
-        addIn('i.nivel_socioeconomico', nses);
-        addIn('i.tradicional_digital', tipos);
-        const filtrosActivos = filtroParts.length > 0;
-
-        const factorByCircuito = new Map<number, number>();
-        if (filtrosActivos) {
-          type PesoRow = { sc_id: number; caras_total: number; caras_match: number };
-          // COUNT(DISTINCT rsv.id): un mismo circuito puede colgar de varias
-          // campañas por el join de idquote y sin DISTINCT se contaría doble.
-          // El denominador NO excluye inventarios 'Inactivo' — la reserva existió
-          // y el costo del circuito la cubre, aunque el mueble se archive después.
-          const pesoRows = await prisma.$queryRawUnsafe<PesoRow[]>(
-            `
-            SELECT sc.id AS sc_id,
-                   COUNT(DISTINCT rsv.id) AS caras_total,
-                   COUNT(DISTINCT CASE WHEN ${filtroParts.join(' AND ')} THEN rsv.id END) AS caras_match
-            FROM campania c
-            INNER JOIN cotizacion cot ON cot.id = c.cotizacion_id
-            INNER JOIN solicitudCaras sc
-              ON sc.idquote = CAST(cot.id_propuesta AS CHAR) COLLATE utf8mb4_unicode_ci
-            INNER JOIN reservas rsv ON rsv.solicitudCaras_id = sc.id
-            INNER JOIN inventarios i ON i.id = rsv.inventario_id
-            WHERE c.status != 'inactiva'
-              AND rsv.deleted_at IS NULL
-              ${periodoClause}
-            GROUP BY sc.id
-            `,
-            ...filtroVals,
-            ...periodoParams,
-          );
-          for (const r of pesoRows) {
-            const total = Number(r.caras_total) || 0;
-            const match = Number(r.caras_match) || 0;
-            if (total > 0 && match > 0) factorByCircuito.set(Number(r.sc_id), match / total);
-          }
-        }
-
-        const apsByCircuito = new Map<number, Set<number>>();
-        for (const r of apsRows) {
-          const k = Number(r.sc_id);
-          const aps = Number(r.aps);
-          if (isNaN(aps)) continue;
-          const set = apsByCircuito.get(k);
-          if (set) set.add(aps); else apsByCircuito.set(k, new Set([aps]));
-        }
-
-        const postedAllByCampana = new Set<number>();
-        for (const r of campRows) {
-          if (r.posted_to_sap === 1) postedAllByCampana.add(Number(r.id));
-        }
-
-        const postedApsByCampana = new Map<number, Set<number>>();
-        for (const r of postedApsRows) {
-          if (!r.posted_aps) continue;
-          try {
-            const arr = JSON.parse(r.posted_aps);
-            if (Array.isArray(arr)) {
-              postedApsByCampana.set(
-                Number(r.id),
-                new Set(arr.map((a: any) => Number(a)).filter((n: number) => !isNaN(n)))
-              );
-            }
-          } catch { /* JSON inválido — sin posted por APS */ }
-        }
-
-        let pendientesCount = 0, pendientesMonto = 0, posteadasCount = 0, posteadasMonto = 0;
-        for (const r of circuitos) {
-          // factor 0 = el circuito no toca el filtro (o no tiene caras vivas
-          // que atribuir): no cuenta ni aporta monto.
-          const factor = filtrosActivos ? (factorByCircuito.get(Number(r.sc_id)) ?? 0) : 1;
-          if (factor === 0) continue;
-          const monto = (Number(r.monto) || 0) * factor;
-          const apsSet = apsByCircuito.get(Number(r.sc_id));
-          const postedSet = postedApsByCampana.get(Number(r.campania_id));
-          const postedByAps = !!apsSet && apsSet.size > 0 && !!postedSet &&
-            [...apsSet].every((a) => postedSet.has(a));
-          if (postedAllByCampana.has(Number(r.campania_id)) || postedByAps) {
-            posteadasCount++;
-            posteadasMonto += monto;
-          } else {
-            pendientesCount++;
-            pendientesMonto += monto;
-          }
-        }
-
-        const round2 = (n: number) => Math.round(n * 100) / 100;
-        return {
-          pendientes: { count: pendientesCount, monto: round2(pendientesMonto) },
-          posteadas: { count: posteadasCount, monto: round2(posteadasMonto) },
-          total: {
-            count: pendientesCount + posteadasCount,
-            monto: round2(pendientesMonto + posteadasMonto),
-          },
-        };
+        return computePosteoStats({
+          fi, ff,
+          inventarioFiltro: { estados, ciudades, formatos, nses, tipos },
+        });
       }, CACHE_TTL.DASHBOARD_STATS);
 
       res.json({ success: true, data });
@@ -1270,9 +1241,27 @@ export class DashboardController {
     };
     addIn('i.estado', params.estados);
     addIn('i.plaza', params.ciudades);
-    addIn('i.mueble', params.formatos);
+    // Formato por formato EFECTIVO: tipo_de_mueble gana cuando es un formato
+    // del catalogo (PARABUS/BOLERO cuenta como BOLERO) — ver getCatalogoFormatos.
+    if (params.formatos.length > 0) {
+      const catalogo = await getCatalogoFormatos();
+      if (catalogo.length > 0) {
+        const catPh = catalogo.map(() => '?').join(',');
+        const selPh = params.formatos.map(() => '?').join(',');
+        colFilterParts.push(
+          `(CASE WHEN i.tipo_de_mueble IN (${catPh}) THEN i.tipo_de_mueble ELSE i.mueble END) IN (${selPh})`
+        );
+        colFilterVals.push(...catalogo, ...params.formatos);
+      } else {
+        addIn('i.mueble', params.formatos);
+      }
+    }
     addIn('i.nivel_socioeconomico', params.nses);
     addIn('i.tradicional_digital', params.tipos);
+    if (params.inventarioId) {
+      colFilterParts.push('i.id = ?');
+      colFilterVals.push(String(params.inventarioId));
+    }
     // Circuito Mi Macro Periférico: se distingue por tipo_de_mueble (comparte mueble con la calle).
     if (params.micromacro === 'excluir') {
       colFilterParts.push('i.tipo_de_mueble NOT LIKE ?');
@@ -1303,7 +1292,7 @@ export class DashboardController {
         i.id, i.codigo_unico, i.plaza, i.mueble, i.tipo_de_mueble,
         i.tradicional_digital, i.municipio, i.estado, i.latitud, i.longitud,
         CASE
-          WHEN i.estatus = 'Bloqueado' THEN 'Bloqueado'
+          WHEN i.estatus IN (${ESTATUS_INVENTARIO_BLOQUEO_SQL}) THEN 'Bloqueado'
           WHEN r.top_estatus IS NULL   THEN 'Disponible'
           ELSE r.top_estatus
         END AS estatus_efectivo,
@@ -1369,7 +1358,7 @@ export class DashboardController {
           ${calendarioClause}
         GROUP BY ei.inventario_id, rsv.cliente_id
       ) pc ON pc.inventario_id = i.id
-      WHERE i.estatus <> 'Bloqueado'
+      WHERE i.estatus NOT IN (${ESTATUS_INVENTARIO_BLOQUEO_SQL})
         ${columnFiltersClause}
     `;
 
@@ -1449,25 +1438,34 @@ export class DashboardController {
     // MULTIRESERVAS: una pieza puede tener varias reservas de varios clientes.
     // Concatenamos TODOS los clientes distintos por pieza (en el período) para que
     // la tabla y el CSV muestren "APPLE, AEROMEXICO" y no solo la reserva ganadora.
-    // reservas.cliente_id resuelve por cliente.id (fallback por CUIC).
+    // reservas.cliente_id resuelve por cliente.id (fallback por CUIC), con
+    // subqueries escalares LIMIT 1: el LEFT JOIN por CUIC multiplicaba filas y,
+    // con reservas cliente_id=0 + ~100 clientes basura con CUIC=0, concatenaba
+    // decenas de nombres ajenos ("Cliente", "Dulces", ...) en una sola celda.
     const pieceIds = itemRows.map(r => r.id);
     const clientesPorPieza = new Map<number, string>();
     // En perPairMode cada fila ya es (pieza, cliente) → no se concatena.
     if (!perPairMode && pieceIds.length > 0) {
       const ph = pieceIds.map(() => '?').join(',');
       const clienteRows = await prisma.$queryRawUnsafe<{ inv_id: number; clientes: string | null }[]>(
-        `SELECT ei.inventario_id AS inv_id,
-                GROUP_CONCAT(DISTINCT COALESCE(clById.T0_U_Cliente, clByCuic.T0_U_Cliente)
-                             ORDER BY COALESCE(clById.T0_U_Cliente, clByCuic.T0_U_Cliente) SEPARATOR ', ') AS clientes
-         FROM reservas rsv
-         INNER JOIN espacio_inventario ei ON ei.id = rsv.inventario_id
-         LEFT JOIN cliente clById ON clById.id = rsv.cliente_id
-         LEFT JOIN cliente clByCuic ON clByCuic.CUIC = rsv.cliente_id
-         WHERE rsv.deleted_at IS NULL
-           AND rsv.estatus IN ('Vendido','Vendido bonificado','Con Arte','Sin Arte','Reservado','Bonificado','Bloqueado')
-           AND ei.inventario_id IN (${ph})
-           ${calendarioClause}
-         GROUP BY ei.inventario_id`,
+        `SELECT inv_id,
+                GROUP_CONCAT(DISTINCT nombre ORDER BY nombre SEPARATOR ', ') AS clientes
+         FROM (
+           SELECT ei.inventario_id AS inv_id,
+                  COALESCE(
+                    (SELECT c1.T0_U_Cliente FROM cliente c1 WHERE c1.id = rsv.cliente_id LIMIT 1),
+                    (SELECT c2.T0_U_Cliente FROM cliente c2 WHERE c2.CUIC = rsv.cliente_id LIMIT 1)
+                  ) AS nombre
+           FROM reservas rsv
+           INNER JOIN espacio_inventario ei ON ei.id = rsv.inventario_id
+           WHERE rsv.deleted_at IS NULL
+             AND rsv.cliente_id > 0
+             AND rsv.estatus IN ('Vendido','Vendido bonificado','Con Arte','Sin Arte','Reservado','Bonificado','Bloqueado')
+             AND ei.inventario_id IN (${ph})
+             ${calendarioClause}
+         ) t
+         WHERE nombre IS NOT NULL
+         GROUP BY inv_id`,
         ...pieceIds,
       );
       for (const cr of clienteRows) {
@@ -1496,7 +1494,11 @@ export class DashboardController {
         estado: r.estado,
         latitud: r.latitud,
         longitud: r.longitud,
-        estatus: r.estatus_efectivo,
+        // Vendidos desglosados por tipo de venta (Renta/Bonificado/Cortesía/
+        // Intercambio) via prefijo del articulo. El resto queda tal cual.
+        estatus: ESTATUS_VENDIDO_SET.has(r.estatus_efectivo)
+          ? tipoVentaVendido(r.estatus_efectivo, solInfo?.articulo)
+          : r.estatus_efectivo,
         cliente_nombre: clienteNombre,
         cuic: solInfo?.cuic || null,
         marca: solInfo?.marca || null,
@@ -1759,7 +1761,7 @@ export class DashboardController {
 
     const allResults: InventoryDetailItem[] = inventarios.map(inv => {
       const info = inventarioInfo[inv.id];
-      const estatusActual = inv.estatus === 'Bloqueado' ? 'Bloqueado' : info?.estatus || 'Disponible';
+      const estatusActual = esInventarioBloqueado(inv.estatus) ? 'Bloqueado' : info?.estatus || 'Disponible';
       return {
         id: inv.id,
         codigo_unico: inv.codigo_unico,

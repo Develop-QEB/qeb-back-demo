@@ -15,8 +15,10 @@ router.get('/:id/full', propuestasController.getFullDetails.bind(propuestasContr
 router.get('/:id/inventario', propuestasController.getInventarioReservado.bind(propuestasController));
 router.get('/:id/comments', propuestasController.getComments.bind(propuestasController));
 router.get('/:id/reservas-modal', propuestasController.getReservasForModal.bind(propuestasController));
+router.get('/:id/reservas-historial', propuestasController.getReservasHistorial.bind(propuestasController));
 router.get('/:id/caras', propuestasController.getCaras.bind(propuestasController));
 router.get('/:id/historial', propuestasController.getHistorial.bind(propuestasController));
+router.get('/:id/completitud', propuestasController.getCompletitud.bind(propuestasController));
 router.get('/:id', propuestasController.getById.bind(propuestasController));
 
 // POST routes
@@ -24,6 +26,8 @@ router.post('/:id/comments', propuestasController.addComment.bind(propuestasCont
 router.post('/:id/approve', propuestasController.approve.bind(propuestasController));
 router.post('/:id/reservas', propuestasController.createReservas.bind(propuestasController));
 router.post('/:id/reservas/toggle', propuestasController.toggleReserva.bind(propuestasController));
+// Bloquear / desbloquear un circuito (apartado exclusivo de Tráfico). body: { activo: boolean }
+router.post('/:id/circuito/:caraId/bloqueo', propuestasController.toggleBloqueoCircuito.bind(propuestasController));
 
 // PATCH routes
 router.patch('/:id/status', propuestasController.updateStatus.bind(propuestasController));

@@ -16,11 +16,21 @@ import { emitToAll, SOCKET_EVENTS } from '../config/socket';
 import { correoPermitido } from '../utils/correoPrefs';
 import nodemailer from 'nodemailer';
 import { logHistorial } from '../utils/historial';
+import { hasFullVisibility, hasTeamVisibility, getTeamMemberIds, getVisibleCampanaIds, getVisiblePropuestaIds } from '../utils/permissions';
 
 // Estatus que cuentan como "resueltos": no entran al badge de la campanita ni
 // al filtro "sin finalizar" / "no leídas" de la lista. Fuente única de verdad
 // para que el conteo del header y el de la página no se descuadren.
-const ESTATUS_RESUELTOS = ['Atendido', 'Rechazado', 'Cancelado'];
+const ESTATUS_RESUELTOS = ['Atendido', 'Finalizada', 'Aprobada', 'Completado', 'Rechazado', 'Cancelado'];
+
+// Tipos cuya referencia (solicitud / propuesta / campaña) viaja en `contenido` y no
+// se infiere por prioridad de ids. Antes solo Autorización/Rechazo/Aprobación:
+// "Aviso Eliminación" (contenido=campana) caía al fallback por id_solicitud y el
+// front pintaba "Ver Propuesta" y abría la propuesta editable aunque ya era campaña.
+function usaContenidoComoReferencia(tipo: string | null | undefined): boolean {
+  if (!tipo) return false;
+  return tipo.includes('Autorización') || tipo.includes('Rechazo') || tipo.includes('Aprobación') || tipo === 'Aviso Eliminación';
+}
 
 // Exact token match for comma-separated id_asignado field (avoids substring false positives)
 function idAsignadoMatch(userId: number | string): Record<string, unknown>[] {
@@ -32,6 +42,29 @@ function idAsignadoMatch(userId: number | string): Record<string, unknown>[] {
     { id_asignado: { contains: `,${id},` } },   // middle: "...,123,..."
   ];
 }
+
+// Tareas de autorización: solo las ve quien debe aprobarlas.
+//
+// En estas filas `id_responsable` es el asesor que SOLICITÓ la autorización y
+// `id_asignado` es quien debe aprobarla (ver services/autorizacion.service.ts).
+// Al traer la bandeja por "responsable O asignado", al asesor le aparecían como
+// tarea pendiente propia autorizaciones que no le toca resolver.
+//
+// Feedback 2026-09-17 (Jos): deben salirle únicamente al aprobador. Se filtra
+// por prefijo para cubrir DG, DCM y sus filtros — y cualquier tipo nuevo.
+// Verificado en PROD y PRUEBAS antes del cambio:
+//  - Ninguna tarea de autorización tiene `id_asignado` vacío, así que ninguna
+//    queda sin destinatario al quitar la rama de `id_responsable`.
+//  - Solo cambia para 'Autorización DG', 'Autorización DCM' y sus filtros. En
+//    Eliminación y Desposteo el responsable YA es el aprobador (va también en
+//    `id_asignado`), así que ahí no cambia nada.
+const PREFIJOS_TAREA_SOLO_APROBADOR = ['Autorización', 'Filtro Autorización'];
+
+const NO_ES_TAREA_DE_AUTORIZACION = {
+  NOT: {
+    OR: PREFIJOS_TAREA_SOLO_APROBADOR.map(prefijo => ({ tipo: { startsWith: prefijo } })),
+  },
+};
 
 const transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST || 'smtp.gmail.com',
@@ -110,9 +143,17 @@ export class NotificacionesController {
         }
 
         const porResponsable = ids.map(id => ({ id_responsable: id }));
+        // En la lista de TAREAS, la rama de `id_responsable` excluye las
+        // autorizaciones: esas solo entran por `id_asignado` (el aprobador).
+        // Ver NO_ES_TAREA_DE_AUTORIZACION. La vista de notificaciones no se
+        // toca: ahí el destinatario siempre es `id_responsable`.
+        const porResponsableTareas = porResponsable.map(cond => ({
+          ...cond,
+          ...NO_ES_TAREA_DE_AUTORIZACION,
+        }));
         where.OR = vistaNotificaciones
           ? porResponsable
-          : [...porResponsable, ...ids.flatMap(id => idAsignadoMatch(id))];
+          : [...porResponsableTareas, ...ids.flatMap(id => idAsignadoMatch(id))];
       }
 
       if (vistaNotificaciones || vistaTareas) {
@@ -215,7 +256,7 @@ export class NotificacionesController {
             SELECT /*+ MAX_EXECUTION_TIME(5000) */ DISTINCT t.id FROM tareas t
             LEFT JOIN solicitud sol ON sol.id = CAST(NULLIF(t.id_solicitud, '') AS UNSIGNED)
             LEFT JOIN cliente cl ON cl.CUIC = CAST(NULLIF(sol.cuic, '') AS UNSIGNED)
-            WHERE COALESCE(cl.T0_U_Cliente, sol.razon_social) LIKE ${clienteLike}
+            WHERE COALESCE(NULLIF(cl.T0_U_Cliente, 'Cliente'), sol.razon_social) LIKE ${clienteLike}
                OR sol.asesor LIKE ${clienteLike}
             LIMIT 1000
           `;
@@ -340,7 +381,7 @@ export class NotificacionesController {
         // tabla nueva (permite al front mostrar "Ver historial (N)").
         const solicitudes = await prisma.$queryRaw<{ id: number; asesor: string | null; nombre_usuario: string | null; cliente_nombre: string | null; notas_direccion: string | null; notas_direccion_bitacora_count: bigint | number; descripcion_trafico: string | null }[]>`
           SELECT s.id, s.asesor, s.nombre_usuario,
-                 COALESCE(cl.T0_U_Cliente, s.razon_social) AS cliente_nombre,
+                 COALESCE(NULLIF(cl.T0_U_Cliente, 'Cliente'), s.razon_social) AS cliente_nombre,
                  COALESCE(
                    (SELECT snd.texto FROM solicitud_nota_direccion snd
                      WHERE snd.id_solicitud = s.id
@@ -436,11 +477,11 @@ export class NotificacionesController {
         mensaje: tarea.descripcion || tarea.contenido || '',
         tipo: tarea.tipo || 'info',
         leida: tarea.estatus === 'Atendido',
-        referencia_tipo: (tarea.tipo?.includes('Autorización') || tarea.tipo?.includes('Rechazo') || tarea.tipo?.includes('Aprobación')) && tarea.contenido && ['solicitud', 'propuesta', 'campana'].includes(tarea.contenido)
+        referencia_tipo: usaContenidoComoReferencia(tarea.tipo) && tarea.contenido && ['solicitud', 'propuesta', 'campana'].includes(tarea.contenido)
           ? tarea.contenido
           : tarea.id_solicitud ? 'solicitud' : tarea.id_propuesta ? 'propuesta' : tarea.campania_id ? 'campana' : null,
-        referencia_id: (tarea.tipo?.includes('Autorización') || tarea.tipo?.includes('Rechazo') || tarea.tipo?.includes('Aprobación')) && tarea.contenido === 'campana' ? tarea.campania_id
-          : (tarea.tipo?.includes('Autorización') || tarea.tipo?.includes('Rechazo') || tarea.tipo?.includes('Aprobación')) && tarea.contenido === 'propuesta' ? (tarea.id_propuesta ? parseInt(tarea.id_propuesta) : null)
+        referencia_id: usaContenidoComoReferencia(tarea.tipo) && tarea.contenido === 'campana' ? tarea.campania_id
+          : usaContenidoComoReferencia(tarea.tipo) && tarea.contenido === 'propuesta' ? (tarea.id_propuesta ? parseInt(tarea.id_propuesta) : null)
           : tarea.id_solicitud ? parseInt(tarea.id_solicitud) : tarea.id_propuesta ? parseInt(tarea.id_propuesta) : tarea.campania_id,
         fecha_creacion: tarea.created_at || tarea.fecha_inicio,
         created_at: tarea.created_at,
@@ -573,11 +614,11 @@ export class NotificacionesController {
         mensaje: tarea.descripcion || tarea.contenido || '',
         tipo: tarea.tipo || 'info',
         leida: tarea.estatus === 'Atendido',
-        referencia_tipo: (tarea.tipo?.includes('Autorización') || tarea.tipo?.includes('Rechazo') || tarea.tipo?.includes('Aprobación')) && tarea.contenido && ['solicitud', 'propuesta', 'campana'].includes(tarea.contenido)
+        referencia_tipo: usaContenidoComoReferencia(tarea.tipo) && tarea.contenido && ['solicitud', 'propuesta', 'campana'].includes(tarea.contenido)
           ? tarea.contenido
           : tarea.id_solicitud ? 'solicitud' : tarea.id_propuesta ? 'propuesta' : tarea.campania_id ? 'campana' : null,
-        referencia_id: (tarea.tipo?.includes('Autorización') || tarea.tipo?.includes('Rechazo') || tarea.tipo?.includes('Aprobación')) && tarea.contenido === 'campana' ? tarea.campania_id
-          : (tarea.tipo?.includes('Autorización') || tarea.tipo?.includes('Rechazo') || tarea.tipo?.includes('Aprobación')) && tarea.contenido === 'propuesta' ? (tarea.id_propuesta ? parseInt(tarea.id_propuesta) : null)
+        referencia_id: usaContenidoComoReferencia(tarea.tipo) && tarea.contenido === 'campana' ? tarea.campania_id
+          : usaContenidoComoReferencia(tarea.tipo) && tarea.contenido === 'propuesta' ? (tarea.id_propuesta ? parseInt(tarea.id_propuesta) : null)
           : tarea.id_solicitud ? parseInt(tarea.id_solicitud) : tarea.id_propuesta ? parseInt(tarea.id_propuesta) : tarea.campania_id,
         fecha_creacion: tarea.fecha_inicio,
         fecha_inicio: tarea.fecha_inicio,
@@ -622,7 +663,7 @@ export class NotificacionesController {
               (SELECT COUNT(*) FROM solicitud_nota_direccion snd
                 WHERE snd.id_solicitud = s.id) AS notas_direccion_bitacora_count,
               s.descripcion, s.nombre_usuario, s.asesor,
-              COALESCE(cl.T0_U_Cliente, s.razon_social) AS cliente_nombre
+              COALESCE(NULLIF(cl.T0_U_Cliente, 'Cliente'), s.razon_social) AS cliente_nombre
             FROM solicitud s
             LEFT JOIN cliente cl ON cl.CUIC = CAST(s.cuic AS UNSIGNED)
             WHERE s.id = ${solId}
@@ -1022,11 +1063,11 @@ export class NotificacionesController {
         tipo: tarea.tipo || 'info',
         leida: !esAutorizacion,
         requiere_accion: esAutorizacion,
-        referencia_tipo: (tarea.tipo?.includes('Autorización') || tarea.tipo?.includes('Rechazo') || tarea.tipo?.includes('Aprobación')) && tarea.contenido && ['solicitud', 'propuesta', 'campana'].includes(tarea.contenido)
+        referencia_tipo: usaContenidoComoReferencia(tarea.tipo) && tarea.contenido && ['solicitud', 'propuesta', 'campana'].includes(tarea.contenido)
           ? tarea.contenido
           : tarea.id_solicitud ? 'solicitud' : tarea.id_propuesta ? 'propuesta' : tarea.campania_id ? 'campana' : null,
-        referencia_id: (tarea.tipo?.includes('Autorización') || tarea.tipo?.includes('Rechazo') || tarea.tipo?.includes('Aprobación')) && tarea.contenido === 'campana' ? tarea.campania_id
-          : (tarea.tipo?.includes('Autorización') || tarea.tipo?.includes('Rechazo') || tarea.tipo?.includes('Aprobación')) && tarea.contenido === 'propuesta' ? (tarea.id_propuesta ? parseInt(tarea.id_propuesta) : null)
+        referencia_id: usaContenidoComoReferencia(tarea.tipo) && tarea.contenido === 'campana' ? tarea.campania_id
+          : usaContenidoComoReferencia(tarea.tipo) && tarea.contenido === 'propuesta' ? (tarea.id_propuesta ? parseInt(tarea.id_propuesta) : null)
           : tarea.id_solicitud ? parseInt(tarea.id_solicitud) : tarea.id_propuesta ? parseInt(tarea.id_propuesta) : tarea.campania_id,
         fecha_creacion: tarea.fecha_inicio,
         estatus: tarea.estatus,
@@ -1195,7 +1236,12 @@ export class NotificacionesController {
 
         const asignadoConds = ids.flatMap(id => idAsignadoMatch(id));
         where.OR = [
-          ...ids.map(id => ({ id_responsable: id })),
+          // Mismo criterio que getAll: las autorizaciones no cuentan por
+          // `id_responsable` (ese es el solicitante), solo por `id_asignado`.
+          // Si el badge y la lista no aplican la MISMA regla se descuadran —
+          // que es justo el bug que corrigió 2a7d3bf (2026-08-12).
+          // Las notificaciones no se ven afectadas: su tipo es 'Notificación'.
+          ...ids.map(id => ({ id_responsable: id, ...NO_ES_TAREA_DE_AUTORIZACION })),
           // En las NOTIFICACIONES, id_asignado es el AUTOR (no el destinatario),
           // así que el match por asignado solo aplica a TAREAS reales. Si no, el
           // badge se inflaba contando notificaciones que el propio usuario generó.
@@ -1656,7 +1702,8 @@ export class NotificacionesController {
 
       // Validar permiso: DG puede aprobar DG, DCM puede aprobar DCM
       const esDG = puestoUpper === 'DG' || puestoUpper === 'DIRECTOR GENERAL' || puestoUpper === 'DIRECCIÓN GENERAL' || puestoUpper === 'DIRECCION GENERAL';
-      const esDCM = puestoUpper === 'DCM' || puestoUpper === 'DIRECTOR COMERCIAL' || puestoUpper === 'DIRECCIÓN COMERCIAL' || puestoUpper === 'DIRECCION COMERCIAL';
+      // 'Director Comercial Aeropuerto' (Marcos) aprueba el slot DCM de UDC.
+      const esDCM = puestoUpper === 'DCM' || puestoUpper === 'DIRECTOR COMERCIAL' || puestoUpper === 'DIRECCIÓN COMERCIAL' || puestoUpper === 'DIRECCION COMERCIAL' || puestoUpper === 'DIRECTOR COMERCIAL AEROPUERTO';
       const tienePermiso = (tipoUpper === 'DG' && esDG) || (tipoUpper === 'DCM' && esDCM);
 
       if (!tienePermiso) {
@@ -1768,6 +1815,7 @@ export class NotificacionesController {
       const motivoFinal = String(motivo || comentario || '').trim();
       if (!tareaId || isNaN(tareaId)) { res.status(400).json({ success: false, error: 'tareaId inválido' }); return; }
       if (!motivoFinal) { res.status(400).json({ success: false, error: 'Se requiere un motivo de rechazo' }); return; }
+      if (motivoFinal.replace(/[\s\p{P}\p{S}]+/gu, '').length < 3) { res.status(400).json({ success: false, error: 'El motivo de rechazo debe explicar la razón (no solo puntuación).' }); return; }
 
       const tarea = await prisma.tareas.findUnique({ where: { id: tareaId }, select: { id_asignado: true, tipo: true } });
       if (!tarea) { res.status(404).json({ success: false, error: 'Tarea no encontrada' }); return; }
@@ -1814,6 +1862,15 @@ export class NotificacionesController {
         });
         return;
       }
+      // Endurecer: no aceptar motivos triviales (solo puntuación/espacios como
+      // "." o "-"), que dejaban el historial con "Motivo: ." (feedback Jos).
+      if (String(comentario).replace(/[\s\p{P}\p{S}]+/gu, '').length < 3) {
+        res.status(400).json({
+          success: false,
+          error: 'El motivo de rechazo debe explicar la razón (mínimo 3 caracteres, no solo puntuación).',
+        });
+        return;
+      }
 
       // Verificar que el usuario tiene permiso para rechazar (DG o DCM)
       const usuario = await prisma.usuario.findUnique({
@@ -1833,7 +1890,8 @@ export class NotificacionesController {
 
       // Determinar el tipo de autorización según el puesto del usuario
       const esDG = puestoUpper === 'DG' || puestoUpper === 'DIRECTOR GENERAL' || puestoUpper === 'DIRECCIÓN GENERAL' || puestoUpper === 'DIRECCION GENERAL';
-      const esDCM = puestoUpper === 'DCM' || puestoUpper === 'DIRECTOR COMERCIAL' || puestoUpper === 'DIRECCIÓN COMERCIAL' || puestoUpper === 'DIRECCION COMERCIAL';
+      // 'Director Comercial Aeropuerto' (Marcos) aprueba el slot DCM de UDC.
+      const esDCM = puestoUpper === 'DCM' || puestoUpper === 'DIRECTOR COMERCIAL' || puestoUpper === 'DIRECCIÓN COMERCIAL' || puestoUpper === 'DIRECCION COMERCIAL' || puestoUpper === 'DIRECTOR COMERCIAL AEROPUERTO';
 
       let tipoAutorizacion: 'dg' | 'dcm';
       if (esDG) {
@@ -1954,17 +2012,28 @@ export class NotificacionesController {
       // cliente.CUIC. La query anterior comparaba CUIC contra id y por eso
       // nunca encontraba el registro — se caia al fallback razon_social.
       // Mismo bug que ya se corrigio en inventarios.controller.ts:838.
+      //
+      // Feedback 2026-09-10 (Jos): los clientes lead (creados a mano, sin
+      // CUIC) apuntan al cliente placeholder #152 que tiene T0_U_Cliente='Cliente'
+      // literal. En esos casos el bloque de abajo sobrescribia la buena
+      // razon_social por el string "Cliente" y el modal filtro autorizacion
+      // se veia raro. Solucion: si el cliente es placeholder (T0_U_Cliente='Cliente'
+      // o vacio, o CUIC=0), preferir solicitud.razon_social (que trae el
+      // nombre real del lead).
       let clienteNombre: string | null = solicitud?.razon_social || null;
       if (solicitud?.cliente_id) {
         const clienteRecord = await prisma.cliente.findUnique({
           where: { id: solicitud.cliente_id },
-          select: { T0_U_Cliente: true, T0_U_RazonSocial: true },
+          select: { CUIC: true, T0_U_Cliente: true, T0_U_RazonSocial: true },
         });
-        if (clienteRecord?.T0_U_Cliente) {
-          clienteNombre = clienteRecord.T0_U_Cliente;
-        } else if (clienteRecord?.T0_U_RazonSocial) {
+        const nombreCliente = (clienteRecord?.T0_U_Cliente || '').trim();
+        const esPlaceholder = !clienteRecord?.CUIC || nombreCliente === '' || nombreCliente === 'Cliente';
+        if (!esPlaceholder && nombreCliente) {
+          clienteNombre = nombreCliente;
+        } else if (!esPlaceholder && clienteRecord?.T0_U_RazonSocial) {
           clienteNombre = clienteRecord.T0_U_RazonSocial;
         }
+        // Si es placeholder (lead), clienteNombre se queda como solicitud.razon_social.
       }
 
       const caras = await prisma.solicitudCaras.findMany({
@@ -2014,6 +2083,18 @@ export class NotificacionesController {
         }
       }
 
+      // Etapa visual del filtro DG (mismo criterio que propuestas.controller:970
+      // y campanas.controller getCaras). idquote aqui es el id_propuesta como
+      // string, igual que lo guarda solicitudCaras y tareas.id_propuesta.
+      const filtroDgAbierto = await prisma.tareas.count({
+        where: {
+          id_propuesta: idquote,
+          tipo: 'Filtro Autorización DG',
+          estatus: { in: ['Pendiente', 'En proceso', 'En Proceso'] },
+        },
+      });
+      const enFiltroDg = filtroDgAbierto > 0;
+
       const carasConTarifa = caras.map(cara => {
         const totalCarasLocal = (cara.caras || 0) + (Number(cara.bonificacion) || 0);
         const totalCarasGrupo = cara.grupo_rt_bf ? (grupoCarasMap.get(cara.grupo_rt_bf) || totalCarasLocal) : totalCarasLocal;
@@ -2028,6 +2109,7 @@ export class NotificacionesController {
           catorcena: catorcenaInfo,
           cliente: clienteNombre,
           campana: solicitud?.producto_nombre || solicitud?.descripcion || null,
+          en_filtro_dg: enFiltroDg,
         };
       });
 
@@ -2111,43 +2193,48 @@ export class NotificacionesController {
   async getCampanasParaActividad(req: AuthRequest, res: Response): Promise<void> {
     try {
       const userId = req.user?.userId;
-      const rol = req.user?.rol;
+      const rol = req.user?.rol || '';
       if (!userId) { res.status(401).json({ success: false, error: 'No autenticado' }); return; }
       if (!puedeCrearActividadComercial(rol)) {
         res.status(403).json({ success: false, error: 'Rol no autorizado' });
         return;
       }
       const search = (req.query.search as string || '').trim();
-      const userIdStr = String(userId);
       const like = search ? `%${search}%` : null;
 
-      // Match "propio" del asesor: propuesta.id_asignado contiene su id
-      // (comma-separated) o solicitud.usuario_id == su id.
+      // Misma logica de visibilidad que /campanas: DEV/Admin/Gerente ven todo,
+      // Asesor Comercial ve suyas + donde tenga tarea abierta. Antes el modal
+      // solo mostraba las "propias" por FIND_IN_SET, lo que impedia buscar por
+      // ID campanas ajenas (reporte Jos 2026-11-04 con 80905 PINTURAS BEREL).
+      let visibleClause = '';
+      const visibleParams: unknown[] = [];
+      if (!hasFullVisibility(rol)) {
+        const teamIds = hasTeamVisibility(rol) ? await getTeamMemberIds(prisma, userId) : undefined;
+        const visibleIds = await getVisibleCampanaIds(prisma, userId, teamIds);
+        if (visibleIds.length === 0) { res.json({ success: true, data: [] }); return; }
+        visibleClause = `AND c.id IN (${visibleIds.map(() => '?').join(',')})`;
+        visibleParams.push(...visibleIds);
+      }
+
       const rows = await prisma.$queryRawUnsafe<Array<{
         id: number; nombre: string; status: string;
         cliente: string | null; marca: string | null;
       }>>(`
         SELECT DISTINCT
           c.id, c.nombre, c.status,
-          COALESCE(cl.T0_U_Cliente, cl.T0_U_RazonSocial, s.razon_social) AS cliente,
+          COALESCE(NULLIF(cl.T0_U_Cliente, 'Cliente'), NULLIF(cl.T0_U_RazonSocial, ''), s.razon_social) AS cliente,
           s.marca_nombre AS marca
         FROM campania c
         LEFT JOIN cotizacion ct ON ct.id = c.cotizacion_id
         LEFT JOIN propuesta p ON p.id = ct.id_propuesta
         LEFT JOIN solicitud s ON s.id = p.solicitud_id
         LEFT JOIN cliente cl ON cl.id = c.cliente_id
-        WHERE
-          c.status <> 'Rechazada'
-          AND (
-            FIND_IN_SET(?, REPLACE(IFNULL(p.id_asignado, ''), ' ', '')) > 0
-            OR s.usuario_id = ?
-          )
+        WHERE c.status <> 'Rechazada'
+          ${visibleClause}
           ${like ? 'AND (CAST(c.id AS CHAR) LIKE ? OR c.nombre LIKE ? OR cl.T0_U_Cliente LIKE ? OR s.marca_nombre LIKE ?)' : ''}
         ORDER BY c.fecha_inicio DESC
         LIMIT 100
-      `, ...(like
-        ? [userIdStr, userId, like, like, like, like]
-        : [userIdStr, userId]));
+      `, ...visibleParams, ...(like ? [like, like, like, like] : []));
 
       res.json({ success: true, data: rows });
     } catch (error) {
@@ -2160,15 +2247,25 @@ export class NotificacionesController {
   async getPropuestasParaActividad(req: AuthRequest, res: Response): Promise<void> {
     try {
       const userId = req.user?.userId;
-      const rol = req.user?.rol;
+      const rol = req.user?.rol || '';
       if (!userId) { res.status(401).json({ success: false, error: 'No autenticado' }); return; }
       if (!puedeCrearActividadComercial(rol)) {
         res.status(403).json({ success: false, error: 'Rol no autorizado' });
         return;
       }
       const search = (req.query.search as string || '').trim();
-      const userIdStr = String(userId);
       const like = search ? `%${search}%` : null;
+
+      // Misma logica de visibilidad que /propuestas (ver getCampanasParaActividad).
+      let visibleClause = '';
+      const visibleParams: unknown[] = [];
+      if (!hasFullVisibility(rol)) {
+        const teamIds = hasTeamVisibility(rol) ? await getTeamMemberIds(prisma, userId) : undefined;
+        const visibleIds = await getVisiblePropuestaIds(prisma, userId, teamIds);
+        if (visibleIds.length === 0) { res.json({ success: true, data: [] }); return; }
+        visibleClause = `AND p.id IN (${visibleIds.map(() => '?').join(',')})`;
+        visibleParams.push(...visibleIds);
+      }
 
       const rows = await prisma.$queryRawUnsafe<Array<{
         id: number; status: string;
@@ -2176,28 +2273,60 @@ export class NotificacionesController {
       }>>(`
         SELECT
           p.id, p.status,
-          COALESCE(cl.T0_U_Cliente, cl.T0_U_RazonSocial, s.razon_social) AS cliente,
+          COALESCE(NULLIF(cl.T0_U_Cliente, 'Cliente'), NULLIF(cl.T0_U_RazonSocial, ''), s.razon_social) AS cliente,
           s.marca_nombre AS marca
         FROM propuesta p
         LEFT JOIN solicitud s ON s.id = p.solicitud_id
         LEFT JOIN cliente cl ON cl.id = p.cliente_id
-        WHERE
-          p.deleted_at IS NULL
+        WHERE p.deleted_at IS NULL
           AND p.status NOT IN ('Descartada','Rechazada')
-          AND (
-            FIND_IN_SET(?, REPLACE(IFNULL(p.id_asignado, ''), ' ', '')) > 0
-            OR s.usuario_id = ?
-          )
+          ${visibleClause}
           ${like ? 'AND (CAST(p.id AS CHAR) LIKE ? OR cl.T0_U_Cliente LIKE ? OR s.marca_nombre LIKE ?)' : ''}
         ORDER BY p.updated_at DESC, p.id DESC
         LIMIT 100
-      `, ...(like
-        ? [userIdStr, userId, like, like, like]
-        : [userIdStr, userId]));
+      `, ...visibleParams, ...(like ? [like, like, like] : []));
 
       res.json({ success: true, data: rows });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Error al obtener propuestas';
+      res.status(500).json({ success: false, error: message });
+    }
+  }
+
+  // Lista solicitudes para vincular una actividad comercial. Solicitudes NO
+  // tiene filtro de visibilidad (igual que /solicitudes — cualquier rol de la
+  // whitelist de Actividad Comercial ve todas).
+  async getSolicitudesParaActividad(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const userId = req.user?.userId;
+      const rol = req.user?.rol || '';
+      if (!userId) { res.status(401).json({ success: false, error: 'No autenticado' }); return; }
+      if (!puedeCrearActividadComercial(rol)) {
+        res.status(403).json({ success: false, error: 'Rol no autorizado' });
+        return;
+      }
+      const search = (req.query.search as string || '').trim();
+      const like = search ? `%${search}%` : null;
+
+      const rows = await prisma.$queryRawUnsafe<Array<{
+        id: number; status: string;
+        cliente: string | null; marca: string | null;
+      }>>(`
+        SELECT
+          s.id, s.status,
+          COALESCE(NULLIF(cl.T0_U_Cliente, 'Cliente'), NULLIF(cl.T0_U_RazonSocial, ''), s.razon_social) AS cliente,
+          s.marca_nombre AS marca
+        FROM solicitud s
+        LEFT JOIN cliente cl ON cl.id = s.cliente_id
+        WHERE s.status <> 'Rechazada'
+          ${like ? 'AND (CAST(s.id AS CHAR) LIKE ? OR cl.T0_U_Cliente LIKE ? OR s.marca_nombre LIKE ? OR s.razon_social LIKE ?)' : ''}
+        ORDER BY s.updated_at DESC, s.id DESC
+        LIMIT 100
+      `, ...(like ? [like, like, like, like] : []));
+
+      res.json({ success: true, data: rows });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Error al obtener solicitudes';
       res.status(500).json({ success: false, error: message });
     }
   }
@@ -2226,8 +2355,11 @@ export class NotificacionesController {
         recordar_dias_antes,
         anio,
         catorcena,
+        catorcenas: catorcenasInput,
         estatus_actividad,
         base,
+        tipo_cliente,
+        tipo_actividad,
       } = req.body as {
         subtipo?: string;
         ref_id?: number | string;
@@ -2239,8 +2371,11 @@ export class NotificacionesController {
         recordar_dias_antes?: number;
         anio?: number | string;
         catorcena?: number | string;
+        catorcenas?: Array<number | string>;
         estatus_actividad?: string;
         base?: string;
+        tipo_cliente?: string;
+        tipo_actividad?: string;
       };
 
       const descripcionTrim = (descripcion || '').trim();
@@ -2262,13 +2397,19 @@ export class NotificacionesController {
       let idSolicitud = '';
 
       const refIdNum = ref_id != null ? Number(ref_id) : NaN;
-      const hasRef = subtipo && ['Campaña', 'Propuesta'].includes(subtipo) && !Number.isNaN(refIdNum) && refIdNum > 0;
+      const hasRef = subtipo && ['Campaña', 'Propuesta', 'Solicitud'].includes(subtipo) && !Number.isNaN(refIdNum) && refIdNum > 0;
 
       // Lead: subtipo valido sin referencia (no se busca en BD).
       // Feedback ajuste 2026-08-13: el asesor puede registrar actividad sobre
       // un prospecto/lead que aun no tiene campaña ni propuesta.
       if (!hasRef && subtipo === 'Lead') {
         subtipoOut = 'Lead';
+      }
+
+      // 'Actividad' (feedback Jos 2026-11-10): standalone sin referencia,
+      // usado para registrar actividades sueltas sin vincular a un recurso.
+      if (!hasRef && subtipo === 'Actividad') {
+        subtipoOut = 'Actividad';
       }
 
       if (hasRef) {
@@ -2281,7 +2422,7 @@ export class NotificacionesController {
             cliente: string | null; marca: string | null; solicitud_id: number | null;
           }>>(`
             SELECT
-              COALESCE(cl.T0_U_Cliente, cl.T0_U_RazonSocial, s.razon_social) AS cliente,
+              COALESCE(NULLIF(cl.T0_U_Cliente, 'Cliente'), NULLIF(cl.T0_U_RazonSocial, ''), s.razon_social) AS cliente,
               s.marca_nombre AS marca,
               s.id AS solicitud_id
             FROM campania c
@@ -2300,12 +2441,12 @@ export class NotificacionesController {
           if (!marca) marca = rows[0].marca;
           campaniaId = refIdNum;
           idSolicitud = rows[0].solicitud_id ? String(rows[0].solicitud_id) : '';
-        } else {
+        } else if (subtipo === 'Propuesta') {
           const rows = await prisma.$queryRawUnsafe<Array<{
             cliente: string | null; marca: string | null; solicitud_id: number | null;
           }>>(`
             SELECT
-              COALESCE(cl.T0_U_Cliente, cl.T0_U_RazonSocial, s.razon_social) AS cliente,
+              COALESCE(NULLIF(cl.T0_U_Cliente, 'Cliente'), NULLIF(cl.T0_U_RazonSocial, ''), s.razon_social) AS cliente,
               s.marca_nombre AS marca,
               s.id AS solicitud_id
             FROM propuesta p
@@ -2322,6 +2463,26 @@ export class NotificacionesController {
           if (!marca) marca = rows[0].marca;
           idPropuestaStr = String(refIdNum);
           idSolicitud = rows[0].solicitud_id ? String(rows[0].solicitud_id) : '';
+        } else {
+          // Solicitud (feedback Jos 2026-11-04)
+          const rows = await prisma.$queryRawUnsafe<Array<{
+            cliente: string | null; marca: string | null;
+          }>>(`
+            SELECT
+              COALESCE(NULLIF(cl.T0_U_Cliente, 'Cliente'), NULLIF(cl.T0_U_RazonSocial, ''), s.razon_social) AS cliente,
+              s.marca_nombre AS marca
+            FROM solicitud s
+            LEFT JOIN cliente cl ON cl.id = s.cliente_id
+            WHERE s.id = ?
+            LIMIT 1
+          `, refIdNum);
+          if (!rows.length) {
+            res.status(404).json({ success: false, error: 'Solicitud no encontrada' });
+            return;
+          }
+          if (!cliente) cliente = rows[0].cliente;
+          if (!marca) marca = rows[0].marca;
+          idSolicitud = String(refIdNum);
         }
       }
 
@@ -2337,14 +2498,53 @@ export class NotificacionesController {
       const anioValido = Number.isFinite(anioNum as number) && (anioNum as number) >= 2020 && (anioNum as number) <= 2035
         ? (anioNum as number)
         : null;
-      const catorcenaNum = catorcena != null && catorcena !== '' ? Number(catorcena) : null;
-      const catorcenaValida = Number.isFinite(catorcenaNum as number) && (catorcenaNum as number) >= 1 && (catorcenaNum as number) <= 26
-        ? Math.trunc(catorcenaNum as number)
-        : null;
-      const estatusActividadValido: 'Abierto' | 'Cerrado' | null =
-        estatus_actividad === 'Abierto' || estatus_actividad === 'Cerrado' ? estatus_actividad : null;
-      const baseValida: 'CIMU' | 'TRADE' | null =
-        base === 'CIMU' || base === 'TRADE' ? base : null;
+      // Catorcenas: aceptamos array nuevo (preferido) + fallback al singular.
+      // Normalizamos a lista unica y ordenada (1..26). Guardamos ambos: el
+      // array `catorcenas` + el primer valor como `catorcena` singular para
+      // que la UI vieja que lee `.catorcena` siga mostrando algo.
+      let catorcenasValidas: number[] = [];
+      if (Array.isArray(catorcenasInput)) {
+        const set = new Set<number>();
+        for (const raw of catorcenasInput) {
+          const n = Number(raw);
+          if (Number.isFinite(n) && n >= 1 && n <= 26) set.add(Math.trunc(n));
+        }
+        catorcenasValidas = [...set].sort((a, b) => a - b);
+      } else {
+        const n = catorcena != null && catorcena !== '' ? Number(catorcena) : NaN;
+        if (Number.isFinite(n) && n >= 1 && n <= 26) catorcenasValidas = [Math.trunc(n)];
+      }
+      const catorcenaValida = catorcenasValidas[0] ?? null;
+      // Estatus: 3 opciones (feedback Jos 2026-10-19). 'Cerrado' legacy se
+      // normaliza a 'Finalizado' al escribir, para que todas las nuevas
+      // actividades usen el vocabulario nuevo.
+      const estatusActividadValido: 'Abierto' | 'Activo' | 'Finalizado' | null =
+        estatus_actividad === 'Abierto' || estatus_actividad === 'Activo' || estatus_actividad === 'Finalizado'
+          ? estatus_actividad
+          : estatus_actividad === 'Cerrado' ? 'Finalizado' : null;
+      const baseValida: 'CIMU' | 'TRADE' | 'UDC' | null =
+        base === 'CIMU' || base === 'TRADE' || base === 'UDC' ? base : null;
+
+      // Nuevos campos (feedback Jos 2026-11-04): "Tipo Cliente" (Lead/Cliente)
+      // y "Tipo Actividad". Se guardan en el JSON contenido para no requerir
+      // migration. Picker ampliado a 10 opciones por Jos 2026-11-10. Legacy
+      // 'Mail'/'Visita' siguen aceptados para no romper flujos existentes
+      // (filas viejas ya tienen esos valores guardados).
+      const tipoClienteValido: 'Lead' | 'Cliente' | null =
+        tipo_cliente === 'Lead' || tipo_cliente === 'Cliente' ? tipo_cliente : null;
+      const TIPOS_ACTIVIDAD_ACEPTADOS = [
+        'Llamada', 'Correo',
+        'Reunión virtual', 'Reunión en oficina', 'Reunión fuera de oficina',
+        'Recorrido',
+        'Presentación general virtual', 'Presentación general presencial',
+        'Presentación estratégica virtual', 'Presentación estratégica presencial',
+        // Legacy (pre 2026-11-10): se mantienen para filas viejas.
+        'Mail', 'Visita',
+      ];
+      const tipoActividadValido: string | null =
+        typeof tipo_actividad === 'string' && TIPOS_ACTIVIDAD_ACEPTADOS.includes(tipo_actividad)
+          ? tipo_actividad
+          : null;
 
       const contenido = JSON.stringify({
         cliente,
@@ -2357,8 +2557,11 @@ export class NotificacionesController {
           : null,
         anio: anioValido,
         catorcena: catorcenaValida,
+        catorcenas: catorcenasValidas,
         estatus_actividad: estatusActividadValido,
         base: baseValida,
+        tipo_cliente: tipoClienteValido,
+        tipo_actividad: tipoActividadValido,
       });
 
       // Título dinámico según si hay referencia a campaña/propuesta o no.
@@ -2373,7 +2576,11 @@ export class NotificacionesController {
           descripcion: descripcionTrim,
           tipo: 'Actividad Comercial',
           categoria: 'Actividad Comercial',
-          estatus: 'Activo',
+          // Tablero CRM + listado comparten `tareas.estatus`. Sincronizamos con
+          // lo que el usuario eligio en el modal (estatus_actividad). Default
+          // 'Abierto'. Antes estaba hard-coded a 'Abierto' lo que hacia que el
+          // listado mostrara otro valor que el modal (feedback Jos 2026-10-20).
+          estatus: estatusActividadValido || 'Abierto',
           fecha_inicio: nowMx,
           fecha_fin: fecha_fin ? new Date(fecha_fin) : defaultFin,
           id_responsable: userId,
@@ -2399,10 +2606,41 @@ export class NotificacionesController {
         origen: 'notificaciones_actividad_comercial',
         extras: {
           cliente, marca, subtipo: subtipoOut, ref_id: refIdOut,
-          anio: anioValido, catorcena: catorcenaValida,
+          anio: anioValido,
+          catorcena: catorcenaValida,
+          catorcenas: catorcenasValidas,
           estatus_actividad: estatusActividadValido, base: baseValida,
         },
       });
+
+      // Espejo en el historial del ID vinculado para que desde la campaña,
+      // propuesta o solicitud también se vea la actividad — feedback Jos
+      // 2026-09-25 / 2026-11-04 (Solicitud).
+      if (campaniaId) {
+        await logHistorial({
+          tipo: 'Campaña', refId: campaniaId,
+          accion: `Actividad comercial #${tarea.id} creada`,
+          usuario: userName, usuarioId: userId, usuarioRol: rol,
+          origen: 'notificaciones_actividad_comercial',
+          extras: { tareaId: tarea.id, descripcion: descripcionTrim.slice(0, 200) },
+        });
+      } else if (idPropuestaStr) {
+        await logHistorial({
+          tipo: 'Propuesta', refId: Number(idPropuestaStr),
+          accion: `Actividad comercial #${tarea.id} creada`,
+          usuario: userName, usuarioId: userId, usuarioRol: rol,
+          origen: 'notificaciones_actividad_comercial',
+          extras: { tareaId: tarea.id, descripcion: descripcionTrim.slice(0, 200) },
+        });
+      } else if (subtipoOut === 'Solicitud' && idSolicitud) {
+        await logHistorial({
+          tipo: 'Solicitud', refId: Number(idSolicitud),
+          accion: `Actividad comercial #${tarea.id} creada`,
+          usuario: userName, usuarioId: userId, usuarioRol: rol,
+          origen: 'notificaciones_actividad_comercial',
+          extras: { tareaId: tarea.id, descripcion: descripcionTrim.slice(0, 200) },
+        });
+      }
 
       emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, {
         tareaId: tarea.id,
@@ -2430,6 +2668,352 @@ export class NotificacionesController {
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Error al crear actividad comercial';
+      res.status(500).json({ success: false, error: message });
+    }
+  }
+
+  // Edita una tarea de tipo "Actividad Comercial" existente. Reusa el mismo
+  // modelo de campos que crearActividadComercial. Solo el creador o roles
+  // Admin/DEV pueden editar. Feedback Jos 2026-09-25: al editar se debe
+  // dejar registro en historial con el diff completo.
+  async editarActividadComercial(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const userId = req.user?.userId;
+      const userName = req.user?.nombre || 'Usuario';
+      const rol = req.user?.rol;
+      if (!userId) { res.status(401).json({ success: false, error: 'No autenticado' }); return; }
+      if (!puedeCrearActividadComercial(rol)) {
+        res.status(403).json({ success: false, error: 'Rol no autorizado' });
+        return;
+      }
+
+      const tareaId = Number(req.params.id);
+      if (!Number.isFinite(tareaId) || tareaId <= 0) {
+        res.status(400).json({ success: false, error: 'id invalido' });
+        return;
+      }
+
+      const previa = await prisma.tareas.findUnique({ where: { id: tareaId } });
+      if (!previa) { res.status(404).json({ success: false, error: 'Tarea no encontrada' }); return; }
+      if (previa.tipo !== 'Actividad Comercial') {
+        res.status(400).json({ success: false, error: 'La tarea no es de tipo Actividad Comercial' });
+        return;
+      }
+      // Solo el creador o roles administrativos pueden editar.
+      const esCreador = previa.id_responsable === userId;
+      const esAdmin = rol === 'Administrador' || rol === 'DEV';
+      if (!esCreador && !esAdmin) {
+        res.status(403).json({ success: false, error: 'Solo el creador puede editar esta actividad' });
+        return;
+      }
+
+      const {
+        subtipo,
+        ref_id,
+        cliente: clienteInput,
+        marca: marcaInput,
+        descripcion,
+        fecha_fin,
+        activar_recordatorio,
+        recordar_dias_antes,
+        anio,
+        catorcena,
+        catorcenas: catorcenasInput,
+        estatus_actividad,
+        base,
+        tipo_cliente,
+        tipo_actividad,
+      } = req.body as {
+        subtipo?: string;
+        ref_id?: number | string;
+        cliente?: string;
+        marca?: string;
+        descripcion?: string;
+        fecha_fin?: string;
+        activar_recordatorio?: boolean;
+        recordar_dias_antes?: number;
+        anio?: number | string;
+        catorcena?: number | string;
+        catorcenas?: Array<number | string>;
+        estatus_actividad?: string;
+        base?: string;
+        tipo_cliente?: string;
+        tipo_actividad?: string;
+      };
+
+      const descripcionTrim = (descripcion || '').trim();
+      if (!descripcionTrim) {
+        res.status(400).json({ success: false, error: 'Descripción requerida' });
+        return;
+      }
+
+      // Reusamos la misma logica de resolucion de subtipo/ref_id de crear.
+      let subtipoOut: string | null = null;
+      let refIdOut: number | null = null;
+      let cliente: string | null = (clienteInput || '').trim() || null;
+      let marca: string | null = (marcaInput || '').trim() || null;
+      let campaniaId: number | null = null;
+      let idPropuestaStr: string | null = null;
+      let idSolicitud = previa.id_solicitud || '';
+
+      const refIdNum = ref_id != null ? Number(ref_id) : NaN;
+      const hasRef = subtipo && ['Campaña', 'Propuesta'].includes(subtipo) && !Number.isNaN(refIdNum) && refIdNum > 0;
+
+      if (!hasRef && subtipo === 'Lead') {
+        subtipoOut = 'Lead';
+      }
+
+      // 'Actividad' (feedback Jos 2026-11-10): standalone sin referencia.
+      if (!hasRef && subtipo === 'Actividad') {
+        subtipoOut = 'Actividad';
+      }
+
+      if (hasRef) {
+        subtipoOut = subtipo as string;
+        refIdOut = refIdNum;
+        if (subtipo === 'Campaña') {
+          const rows = await prisma.$queryRawUnsafe<Array<{
+            cliente: string | null; marca: string | null; solicitud_id: number | null;
+          }>>(`
+            SELECT
+              COALESCE(NULLIF(cl.T0_U_Cliente, 'Cliente'), NULLIF(cl.T0_U_RazonSocial, ''), s.razon_social) AS cliente,
+              s.marca_nombre AS marca,
+              s.id AS solicitud_id
+            FROM campania c
+            LEFT JOIN cotizacion ct ON ct.id = c.cotizacion_id
+            LEFT JOIN propuesta p ON p.id = ct.id_propuesta
+            LEFT JOIN solicitud s ON s.id = p.solicitud_id
+            LEFT JOIN cliente cl ON cl.id = c.cliente_id
+            WHERE c.id = ?
+            LIMIT 1
+          `, refIdNum);
+          if (!rows.length) { res.status(404).json({ success: false, error: 'Campaña no encontrada' }); return; }
+          if (!cliente) cliente = rows[0].cliente;
+          if (!marca) marca = rows[0].marca;
+          campaniaId = refIdNum;
+          idSolicitud = rows[0].solicitud_id ? String(rows[0].solicitud_id) : '';
+        } else {
+          const rows = await prisma.$queryRawUnsafe<Array<{
+            cliente: string | null; marca: string | null; solicitud_id: number | null;
+          }>>(`
+            SELECT
+              COALESCE(NULLIF(cl.T0_U_Cliente, 'Cliente'), NULLIF(cl.T0_U_RazonSocial, ''), s.razon_social) AS cliente,
+              s.marca_nombre AS marca,
+              s.id AS solicitud_id
+            FROM propuesta p
+            LEFT JOIN solicitud s ON s.id = p.solicitud_id
+            LEFT JOIN cliente cl ON cl.id = p.cliente_id
+            WHERE p.id = ?
+            LIMIT 1
+          `, refIdNum);
+          if (!rows.length) { res.status(404).json({ success: false, error: 'Propuesta no encontrada' }); return; }
+          if (!cliente) cliente = rows[0].cliente;
+          if (!marca) marca = rows[0].marca;
+          idPropuestaStr = String(refIdNum);
+          idSolicitud = rows[0].solicitud_id ? String(rows[0].solicitud_id) : '';
+        }
+      }
+
+      const anioNum = anio != null && anio !== '' ? Number(anio) : null;
+      const anioValido = Number.isFinite(anioNum as number) && (anioNum as number) >= 2020 && (anioNum as number) <= 2035
+        ? (anioNum as number) : null;
+      // Catorcenas multi (feedback Jos 2026-10-19): preferimos array;
+      // fallback a singular legacy.
+      let catorcenasValidas: number[] = [];
+      if (Array.isArray(catorcenasInput)) {
+        const set = new Set<number>();
+        for (const raw of catorcenasInput) {
+          const n = Number(raw);
+          if (Number.isFinite(n) && n >= 1 && n <= 26) set.add(Math.trunc(n));
+        }
+        catorcenasValidas = [...set].sort((a, b) => a - b);
+      } else {
+        const n = catorcena != null && catorcena !== '' ? Number(catorcena) : NaN;
+        if (Number.isFinite(n) && n >= 1 && n <= 26) catorcenasValidas = [Math.trunc(n)];
+      }
+      const catorcenaValida = catorcenasValidas[0] ?? null;
+      // Estatus: 3 opciones + alias 'Cerrado' → 'Finalizado' (feedback Jos 2026-10-19).
+      const estatusActividadValido: 'Abierto' | 'Activo' | 'Finalizado' | null =
+        estatus_actividad === 'Abierto' || estatus_actividad === 'Activo' || estatus_actividad === 'Finalizado'
+          ? estatus_actividad
+          : estatus_actividad === 'Cerrado' ? 'Finalizado' : null;
+      const baseValida: 'CIMU' | 'TRADE' | 'UDC' | null =
+        base === 'CIMU' || base === 'TRADE' || base === 'UDC' ? base : null;
+
+      // Akary 2026-11-17: tipo_cliente y tipo_actividad llegaban en el body pero
+      // no se persistian en contenidoNuevo ni se diffeaban, asi que al editar
+      // una actividad comercial se BORRABAN del JSON contenido (regresion desde
+      // el commit que los agrego a crear). Mismo whitelist que crearActividadComercial
+      // (mantener en sync con la lista de L2516).
+      const tipoClienteValido: 'Lead' | 'Cliente' | null =
+        tipo_cliente === 'Lead' || tipo_cliente === 'Cliente' ? tipo_cliente : null;
+      const TIPOS_ACTIVIDAD_ACEPTADOS = [
+        'Llamada', 'Correo',
+        'Reunión virtual', 'Reunión en oficina', 'Reunión fuera de oficina',
+        'Recorrido',
+        'Presentación general virtual', 'Presentación general presencial',
+        'Presentación estratégica virtual', 'Presentación estratégica presencial',
+        'Mail', 'Visita',
+      ];
+      const tipoActividadValido: string | null =
+        typeof tipo_actividad === 'string' && TIPOS_ACTIVIDAD_ACEPTADOS.includes(tipo_actividad)
+          ? tipo_actividad
+          : null;
+      const recordarDiasAntesValido: number | null =
+        activar_recordatorio && recordar_dias_antes != null
+          ? Math.max(0, Math.min(365, Number(recordar_dias_antes) || 0))
+          : null;
+
+      // Snapshot previo para diff + para decidir si preservamos el marcador
+      // de recordatorio ya enviado (ver bloque siguiente). Se movio arriba del
+      // contenidoNuevo para poder consultar prevContenido.recordatorio_enviado_at
+      // al armar el JSON.
+      const prevContenido = previa.contenido ? (() => {
+        try { return JSON.parse(previa.contenido); } catch { return {}; }
+      })() : {};
+
+      // Akary 2026-11-17: idempotencia del recordatorio por correo. El scanner
+      // (enviarRecordatoriosActividadComercial en recordatorios.service) marca
+      // contenido.recordatorio_enviado_at tras disparar; si editamos la tarea
+      // sin tocar los triggers del recordatorio debemos PRESERVARLO (si no se
+      // reenviaria al dia siguiente). Si el usuario cambia fecha_fin,
+      // activar_recordatorio o recordar_dias_antes, lo RESETEAMOS a null para
+      // que la proxima pasada del cron vuelva a disparar.
+      const fechaFinNueva = fecha_fin ? new Date(fecha_fin) : (previa.fecha_fin as Date | null);
+      const fechaFinPrevISO = previa.fecha_fin instanceof Date ? previa.fecha_fin.toISOString() : String(previa.fecha_fin || '');
+      const fechaFinNuevaISO = fechaFinNueva instanceof Date ? fechaFinNueva.toISOString() : String(fechaFinNueva || '');
+      const fechaCambio = fechaFinPrevISO !== fechaFinNuevaISO;
+      const activarCambio = !!prevContenido.activar_recordatorio !== !!activar_recordatorio;
+      const diasCambio = (prevContenido.recordar_dias_antes ?? null) !== (recordarDiasAntesValido ?? null);
+      const invalidarRecordatorio = fechaCambio || activarCambio || diasCambio;
+      const recordatorioEnviadoAt: string | null = invalidarRecordatorio
+        ? null
+        : (typeof prevContenido.recordatorio_enviado_at === 'string' ? prevContenido.recordatorio_enviado_at : null);
+
+      const contenidoNuevo = JSON.stringify({
+        cliente, marca,
+        subtipo: subtipoOut, ref_id: refIdOut,
+        activar_recordatorio: !!activar_recordatorio,
+        recordar_dias_antes: recordarDiasAntesValido,
+        anio: anioValido,
+        catorcena: catorcenaValida,
+        catorcenas: catorcenasValidas,
+        estatus_actividad: estatusActividadValido, base: baseValida,
+        tipo_cliente: tipoClienteValido,
+        tipo_actividad: tipoActividadValido,
+        recordatorio_enviado_at: recordatorioEnviadoAt,
+      });
+
+      const tituloExtra = [cliente, marca].filter(Boolean).join(' · ');
+      const tituloNuevo = hasRef
+        ? `Actividad Comercial · ${subtipoOut} #${refIdOut}`
+        : (tituloExtra ? `Actividad Comercial · ${tituloExtra}` : 'Actividad Comercial');
+
+      const tareaUpd = await prisma.tareas.update({
+        where: { id: tareaId },
+        data: {
+          titulo: tituloNuevo,
+          descripcion: descripcionTrim,
+          fecha_fin: fecha_fin ? new Date(fecha_fin) : previa.fecha_fin,
+          id_solicitud: idSolicitud,
+          id_propuesta: idPropuestaStr,
+          campania_id: campaniaId,
+          contenido: contenidoNuevo,
+          // Sincroniza tareas.estatus con lo que el usuario eligio en el modal.
+          // Si no manda nada mantiene el estatus previo (feedback Jos 2026-10-20).
+          ...(estatusActividadValido ? { estatus: estatusActividadValido } : {}),
+        },
+      });
+
+      // Diff de cambios legibles para el historial.
+      const cambios: Array<{ campo: string; label: string; antes: unknown; despues: unknown }> = [];
+      const cmp = (campo: string, label: string, antes: unknown, despues: unknown) => {
+        const a = antes == null || antes === '' ? null : antes;
+        const d = despues == null || despues === '' ? null : despues;
+        if (JSON.stringify(a) !== JSON.stringify(d)) cambios.push({ campo, label, antes: a, despues: d });
+      };
+      cmp('descripcion', 'Descripción', previa.descripcion, descripcionTrim);
+      cmp('fecha_fin', 'Fecha fin', previa.fecha_fin, tareaUpd.fecha_fin);
+      cmp('subtipo', 'Vínculo', prevContenido.subtipo, subtipoOut);
+      cmp('ref_id', 'ID vinculado', prevContenido.ref_id, refIdOut);
+      cmp('cliente', 'Cliente', prevContenido.cliente, cliente);
+      cmp('marca', 'Marca', prevContenido.marca, marca);
+      cmp('anio', 'Año', prevContenido.anio, anioValido);
+      // Catorcenas: comparamos el array completo. Si solo cambia el array
+      // pero no el singular, debe quedar registrado como un solo cambio.
+      cmp('catorcenas', 'Periodo (catorcenas)',
+        Array.isArray(prevContenido.catorcenas) ? prevContenido.catorcenas : (prevContenido.catorcena ? [prevContenido.catorcena] : []),
+        catorcenasValidas);
+      cmp('estatus_actividad', 'Estatus', prevContenido.estatus_actividad, estatusActividadValido);
+      cmp('base', 'Base', prevContenido.base, baseValida);
+      cmp('activar_recordatorio', 'Recordatorio', !!prevContenido.activar_recordatorio, !!activar_recordatorio);
+      // Akary 2026-11-17: faltaba diff para los dias del recordatorio y para los
+      // dos campos nuevos (tipo_cliente, tipo_actividad). Sin esto cambiarlos
+      // no quedaba en la bitacora del drawer.
+      cmp('recordar_dias_antes', 'Días antes del recordatorio', prevContenido.recordar_dias_antes, recordarDiasAntesValido);
+      cmp('tipo_cliente', 'Tipo Cliente', prevContenido.tipo_cliente, tipoClienteValido);
+      cmp('tipo_actividad', 'Tipo Actividad', prevContenido.tipo_actividad, tipoActividadValido);
+
+      await logHistorial({
+        tipo: 'Tarea',
+        refId: tareaUpd.id,
+        accion: `Editó actividad comercial${cambios.length ? ` (${cambios.length} cambio${cambios.length === 1 ? '' : 's'})` : ''}`,
+        usuario: userName,
+        usuarioId: userId,
+        usuarioRol: rol,
+        origen: 'notificaciones_actividad_comercial',
+        cambios: cambios.length > 0 ? cambios : undefined,
+        extras: {
+          cliente, marca, subtipo: subtipoOut, ref_id: refIdOut,
+          anio: anioValido,
+          catorcena: catorcenaValida,
+          catorcenas: catorcenasValidas,
+          estatus_actividad: estatusActividadValido, base: baseValida,
+          // Akary 2026-11-17: incluir tambien los dos campos nuevos para que
+          // el extras del log tenga la foto completa (igual que crear).
+          tipo_cliente: tipoClienteValido,
+          tipo_actividad: tipoActividadValido,
+        },
+      });
+
+      // Espejo en el historial del ID vinculado (campaña o propuesta) para que
+      // desde ahí también se vea la actividad — feedback Jos 2026-09-25.
+      if (campaniaId) {
+        await logHistorial({
+          tipo: 'Campaña', refId: campaniaId,
+          accion: `Actividad comercial #${tareaUpd.id} editada`,
+          usuario: userName, usuarioId: userId, usuarioRol: rol,
+          origen: 'notificaciones_actividad_comercial',
+          extras: { tareaId: tareaUpd.id, descripcion: descripcionTrim.slice(0, 200) },
+        });
+      } else if (idPropuestaStr) {
+        await logHistorial({
+          tipo: 'Propuesta', refId: Number(idPropuestaStr),
+          accion: `Actividad comercial #${tareaUpd.id} editada`,
+          usuario: userName, usuarioId: userId, usuarioRol: rol,
+          origen: 'notificaciones_actividad_comercial',
+          extras: { tareaId: tareaUpd.id, descripcion: descripcionTrim.slice(0, 200) },
+        });
+      }
+
+      emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, {
+        tareaId: tareaUpd.id, tipo: tareaUpd.tipo, editada: true,
+      });
+
+      res.json({
+        success: true,
+        data: {
+          id: tareaUpd.id,
+          titulo: tareaUpd.titulo,
+          descripcion: tareaUpd.descripcion,
+          tipo: tareaUpd.tipo,
+          estatus: tareaUpd.estatus,
+          fecha_fin: tareaUpd.fecha_fin,
+          cliente, marca, subtipo: subtipoOut, ref_id: refIdOut,
+        },
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Error al editar actividad comercial';
       res.status(500).json({ success: false, error: message });
     }
   }

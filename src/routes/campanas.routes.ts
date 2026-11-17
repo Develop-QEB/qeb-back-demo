@@ -8,6 +8,9 @@ router.use(authMiddleware);
 
 // Rutas estáticas (ANTES de /:id para que no las capture el parámetro dinámico)
 router.get('/stats', campanasController.getStats.bind(campanasController));
+// POST: misma respuesta, pero acepta `ids` en el body (universo explícito de
+// campañas cuando el front filtra en cliente; evita URLs enormes).
+router.post('/stats', campanasController.getStats.bind(campanasController));
 router.get('/usuarios/lista', campanasController.getUsuarios.bind(campanasController));
 router.get('/usuarios/operaciones', campanasController.getUsuariosOperaciones.bind(campanasController));
 router.get('/ordenes-montaje/cat', campanasController.getOrdenMontajeCAT.bind(campanasController));
@@ -44,6 +47,7 @@ router.get('/:id/historial', campanasController.getHistorial.bind(campanasContro
 
 // Reservas (para modal de asignación)
 router.get('/:id/reservas-modal', campanasController.getReservasForModal.bind(campanasController));
+router.get('/:id/reservas-historial', campanasController.getReservasHistorial.bind(campanasController));
 router.post('/:id/reservas', campanasController.createReservas.bind(campanasController));
 router.delete('/:id/reservas', campanasController.deleteReservas.bind(campanasController));
 
@@ -75,6 +79,7 @@ router.post('/:id/cancel-prefactura', campanasController.cancelPrefactura.bind(c
 
 // Gestión de Artes
 router.get('/:id/artes-existentes', campanasController.getArtesExistentes.bind(campanasController));
+router.post('/:id/biblioteca-artes', campanasController.addToBibliotecaArtes.bind(campanasController));
 router.post('/:id/verificar-arte', campanasController.verificarArteExistente.bind(campanasController));
 router.post('/:id/assign-arte', campanasController.assignArte.bind(campanasController));
 router.post('/:id/assign-arte-digital', campanasController.assignArteDigital.bind(campanasController));
