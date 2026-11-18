@@ -39,3 +39,12 @@ export async function catorcenaLabel(fecha: unknown): Promise<string> {
   if (c) return `Cat ${c.numero}/${c.anio}`;
   return `${t.getUTCFullYear()}-${String(t.getUTCMonth() + 1).padStart(2, '0')}-${String(t.getUTCDate()).padStart(2, '0')}`;
 }
+
+// Demo (PERIODOS_LIBRES): fecha "DD/MM/AAAA" para correos y avisos, en lugar
+// de "Cat N - AAAA". undefined si la fecha es nula o inválida.
+export function fechaCorta(fecha: unknown): string | undefined {
+  if (!fecha) return undefined;
+  const t = fecha instanceof Date ? fecha : new Date(fecha as string);
+  if (isNaN(t.getTime())) return undefined;
+  return `${String(t.getUTCDate()).padStart(2, '0')}/${String(t.getUTCMonth() + 1).padStart(2, '0')}/${t.getUTCFullYear()}`;
+}

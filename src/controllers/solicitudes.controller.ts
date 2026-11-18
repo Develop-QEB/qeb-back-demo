@@ -14,6 +14,7 @@ import {
   rechazarFiltroDgComoCorreccion,
 } from '../services/autorizacion.service';
 import { AUTORIZACIONES_DIRECCION_HABILITADAS, PERIODOS_LIBRES } from '../config/demo';
+import { fechaCorta } from '../utils/catorcena';
 import { autoReservarCircuitoSiAplica } from '../services/circuitos.service';
 import { isCircuitoDigital } from '../lib/circuitos';
 import { bonifCaraOverride } from '../utils/bonifCara';
@@ -2783,10 +2784,10 @@ export class SolicitudesController {
           },
         });
 
-        const periodoInicioStr = catorcenaInicio
+        const periodoInicioStr = PERIODOS_LIBRES ? fechaCorta(fecha_inicio) : catorcenaInicio
           ? `Cat ${catorcenaInicio.numero_catorcena} - ${catorcenaInicio.a_o}`
           : null;
-        const periodoFinStr = catorcenaFin
+        const periodoFinStr = PERIODOS_LIBRES ? fechaCorta(fecha_fin) : catorcenaFin
           ? `Cat ${catorcenaFin.numero_catorcena} - ${catorcenaFin.a_o}`
           : null;
 
@@ -3411,10 +3412,10 @@ export class SolicitudesController {
         },
       });
 
-      const periodoInicioStr = catorcenaInicio 
+      const periodoInicioStr = PERIODOS_LIBRES ? fechaCorta(cotizacionData?.fecha_inicio) : catorcenaInicio 
         ? `Cat ${catorcenaInicio.numero_catorcena} - ${catorcenaInicio.a_o}` 
         : undefined;
-      const periodoFinStr = catorcenaFin 
+      const periodoFinStr = PERIODOS_LIBRES ? fechaCorta(fechaFin) : catorcenaFin 
         ? `Cat ${catorcenaFin.numero_catorcena} - ${catorcenaFin.a_o}` 
         : undefined;
 

@@ -29,7 +29,7 @@ import { correoPermitido } from '../utils/correoPrefs';
 import nodemailer from 'nodemailer';
 import { cache, CACHE_KEYS, CACHE_TTL } from '../utils/cache';
 import { logHistorial } from '../utils/historial';
-import { catorcenaLabel } from '../utils/catorcena';
+import { catorcenaLabel, fechaCorta } from '../utils/catorcena';
 import { normalizaHoraHHMM } from '../utils/dateHelper';
 import {
   parseAutorizacionFiltro,
@@ -1362,10 +1362,10 @@ export class PropuestasController {
           },
         }) : null;
 
-        const periodoInicioStr = catorcenaInicio 
+        const periodoInicioStr = PERIODOS_LIBRES ? fechaCorta(cotizacion?.fecha_inicio) : catorcenaInicio 
           ? `Cat ${catorcenaInicio.numero_catorcena} - ${catorcenaInicio.a_o}` 
           : undefined;
-        const periodoFinStr = catorcenaFin 
+        const periodoFinStr = PERIODOS_LIBRES ? fechaCorta(cotizacion?.fecha_fin) : catorcenaFin 
           ? `Cat ${catorcenaFin.numero_catorcena} - ${catorcenaFin.a_o}` 
           : undefined;
 
@@ -1435,10 +1435,10 @@ export class PropuestasController {
             },
           }) : null;
 
-          const periodoInicioStr = catorcenaInicio
+          const periodoInicioStr = PERIODOS_LIBRES ? fechaCorta(cotizacion?.fecha_inicio) : catorcenaInicio
             ? `Cat ${catorcenaInicio.numero_catorcena} - ${catorcenaInicio.a_o}`
             : undefined;
-          const periodoFinStr = catorcenaFin
+          const periodoFinStr = PERIODOS_LIBRES ? fechaCorta(cotizacion?.fecha_fin) : catorcenaFin
             ? `Cat ${catorcenaFin.numero_catorcena} - ${catorcenaFin.a_o}`
             : undefined;
 
@@ -2675,10 +2675,10 @@ export class PropuestasController {
           },
         }) : null;
 
-        const periodoInicioStr = catorcenaInicio 
+        const periodoInicioStr = PERIODOS_LIBRES ? fechaCorta(cotizacion?.fecha_inicio) : catorcenaInicio 
           ? `Cat ${catorcenaInicio.numero_catorcena} - ${catorcenaInicio.a_o}` 
           : undefined;
-        const periodoFinStr = catorcenaFin 
+        const periodoFinStr = PERIODOS_LIBRES ? fechaCorta(cotizacion?.fecha_fin) : catorcenaFin 
           ? `Cat ${catorcenaFin.numero_catorcena} - ${catorcenaFin.a_o}` 
           : undefined;
 
@@ -5413,7 +5413,7 @@ export class PropuestasController {
       if (!inicio_periodo || !fin_periodo) {
         res.status(400).json({
           success: false,
-          error: 'inicio_periodo y fin_periodo son obligatorios. Define la catorcena/mes de la cara antes de guardar.',
+          error: 'inicio_periodo y fin_periodo son obligatorios. Define las fechas del periodo de la cara antes de guardar.',
         });
         return;
       }

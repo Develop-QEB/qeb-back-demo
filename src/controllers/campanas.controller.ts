@@ -2370,7 +2370,7 @@ export class CampanasController {
         ...(reservasSoltadasPorChoque > 0
           ? {
               reservasLiberadas: reservasSoltadasPorChoque,
-              message: `Campaña recorrida. ${reservasSoltadasPorChoque} cara(s) ya estaban ocupadas en la catorcena nueva y se liberaron — vuelve a reservarlas por el buscador.`,
+              message: `Campaña recorrida. ${reservasSoltadasPorChoque} cara(s) ya estaban ocupadas en el periodo nuevo y se liberaron — vuelve a reservarlas por el buscador.`,
             }
           : {}),
       });
@@ -12809,7 +12809,7 @@ export class CampanasController {
       if (!data.inicio_periodo || !data.fin_periodo) {
         res.status(400).json({
           success: false,
-          error: 'inicio_periodo y fin_periodo son obligatorios. Define la catorcena/mes de la cara antes de guardar.',
+          error: 'inicio_periodo y fin_periodo son obligatorios. Define las fechas del periodo de la cara antes de guardar.',
         });
         return;
       }
