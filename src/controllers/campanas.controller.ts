@@ -382,6 +382,18 @@ const ESTATUS_FIRME_SQL_OM = ESTATUS_FIRME.map((e) => `'${e}'`).join(',');
 const ESTATUS_TENTATIVO_SQL_OM = ESTATUS_TENTATIVO.map((e) => `'${e}'`).join(',');
 const ESTATUS_BLOQUEAN_SQL_OM = [...ESTATUS_FIRME, ...ESTATUS_TENTATIVO].map((e) => `'${e}'`).join(',');
 
+// Demo (PERIODOS_LIBRES): rango Desde/Hasta (YYYY-MM-DD) de Órdenes de Montaje
+// en vez de catorcenas. Fin inclusivo (hasta el final del día). null si falta
+// alguna fecha o no es válida.
+function rangoFechasOrdenMontaje(desde: unknown, hasta: unknown): { inicio: Date; fin: Date; clave: string } | null {
+  const esFecha = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+  if (!esFecha(desde) || !esFecha(hasta)) return null;
+  const inicio = new Date(`${desde}T00:00:00.000Z`);
+  const fin = new Date(`${hasta}T23:59:59.999Z`);
+  if (isNaN(inicio.getTime()) || isNaN(fin.getTime()) || inicio > fin) return null;
+  return { inicio, fin, clave: `${desde}|${hasta}` };
+}
+
 async function buildInventarioOcupacionRows(
   inicioFiltro: Date,
   finFiltro: Date,
@@ -457,7 +469,7 @@ async function buildInventarioOcupacionRows(
         asesor: null,
         aps_especifico: null,
         aps_global: null,
-        tipo_periodo: 'catorcena',
+        tipo_periodo: PERIODOS_LIBRES ? 'mensual' : 'catorcena',
         fecha_inicio_periodo: fi,
         fecha_fin_periodo: ff,
         catorcena_numero: catNum,
@@ -495,8 +507,9 @@ async function buildInventarioOcupacionRows(
         PrecioPorCara: 0,
         Vendedor: null,
         Descripcion: null,
-        InicioPeriodo: catYear != null ? `Catorcenas ${catYear}` : null,
-        FinSegmento: catNum != null ? `Catorcena #${String(catNum).padStart(2, '0')}` : null,
+        // PERIODOS_LIBRES: mismas etiquetas que las filas mensuales vendidas.
+        InicioPeriodo: PERIODOS_LIBRES ? (fi ? `Meses ${String(fi).slice(0, 4)}` : null) : (catYear != null ? `Catorcenas ${catYear}` : null),
+        FinSegmento: PERIODOS_LIBRES ? (fi ? `Mes #${String(fi).slice(5, 7)}` : null) : (catNum != null ? `Catorcena #${String(catNum).padStart(2, '0')}` : null),
         Arte: null,
         CodigoArte: null,
         ArteUrl: null,
@@ -521,7 +534,7 @@ async function buildInventarioOcupacionRows(
         bd_sap_post: null,
         posted: false,
         formato,
-        tipo_periodo: 'catorcena',
+        tipo_periodo: PERIODOS_LIBRES ? 'mensual' : 'catorcena',
         ocupacion_estado: estado,
       });
     }
@@ -10303,8 +10316,11 @@ export class CampanasController {
       let yearInicio = req.query.yearInicio ? parseInt(req.query.yearInicio as string) : undefined;
       let yearFin = req.query.yearFin ? parseInt(req.query.yearFin as string) : undefined;
 
+      // Demo (PERIODOS_LIBRES): periodo por fechas libres (Desde/Hasta), sin catorcenas.
+      const rangoFechas = PERIODOS_LIBRES ? rangoFechasOrdenMontaje(req.query.fechaInicio, req.query.fechaFin) : null;
+
       // Si no se envían filtros de catorcena, usar la catorcena actual como default
-      if (!catorcenaInicio || !catorcenaFin || !yearInicio || !yearFin) {
+      if (!PERIODOS_LIBRES && (!catorcenaInicio || !catorcenaFin || !yearInicio || !yearFin)) {
         const catActual = await prisma.catorcenas.findFirst({
           where: {
             fecha_inicio: { lte: new Date() },
@@ -10328,7 +10344,7 @@ export class CampanasController {
       const ocupacion = ((req.query.ocupacion as string) || 'vendido').toLowerCase();
 
       const cacheKey = CACHE_KEYS.ORDEN_MONTAJE_CAT(JSON.stringify({
-        u: req.user?.userId, status, catorcenaInicio, catorcenaFin, yearInicio, yearFin, ocupacion
+        u: req.user?.userId, status, catorcenaInicio, catorcenaFin, yearInicio, yearFin, ocupacion, rf: rangoFechas?.clave ?? null
       }));
       const cached = cache.get<any>(cacheKey);
       if (cached) {
@@ -10337,9 +10353,9 @@ export class CampanasController {
       }
 
       // PASO 1: Resolver fechas de la catorcena pedida (1 query corta).
-      let inicioFiltro: Date | null = null;
-      let finFiltro: Date | null = null;
-      if (yearInicio && catorcenaInicio && yearFin && catorcenaFin) {
+      let inicioFiltro: Date | null = rangoFechas?.inicio ?? null;
+      let finFiltro: Date | null = rangoFechas?.fin ?? null;
+      if (!PERIODOS_LIBRES && yearInicio && catorcenaInicio && yearFin && catorcenaFin) {
         const [catRange] = await prisma.$queryRawUnsafe<{ inicio_filtro: Date | null; fin_filtro: Date | null }[]>(`
           SELECT
             (SELECT fecha_inicio FROM catorcenas WHERE año = ? AND numero_catorcena = ? LIMIT 1) AS inicio_filtro,
@@ -10819,8 +10835,11 @@ export class CampanasController {
       let yearInicio = req.query.yearInicio ? parseInt(req.query.yearInicio as string) : undefined;
       let yearFin = req.query.yearFin ? parseInt(req.query.yearFin as string) : undefined;
 
+      // Demo (PERIODOS_LIBRES): periodo por fechas libres (Desde/Hasta), sin catorcenas.
+      const rangoFechas = PERIODOS_LIBRES ? rangoFechasOrdenMontaje(req.query.fechaInicio, req.query.fechaFin) : null;
+
       // Si no se envían filtros de catorcena, usar la catorcena actual como default
-      if (!catorcenaInicio || !catorcenaFin || !yearInicio || !yearFin) {
+      if (!PERIODOS_LIBRES && (!catorcenaInicio || !catorcenaFin || !yearInicio || !yearFin)) {
         const catActual = await prisma.catorcenas.findFirst({
           where: {
             fecha_inicio: { lte: new Date() },
@@ -10841,7 +10860,7 @@ export class CampanasController {
 
       // Caché 2 min (SHORT) — el WebSocket invalida en cambios reales.
       const cacheKey = CACHE_KEYS.ORDEN_MONTAJE_INVIAN(JSON.stringify({
-        u: req.user?.userId, status, catorcenaInicio, catorcenaFin, yearInicio, yearFin, ocupacion
+        u: req.user?.userId, status, catorcenaInicio, catorcenaFin, yearInicio, yearFin, ocupacion, rf: rangoFechas?.clave ?? null
       }));
       const cached = cache.get<any>(cacheKey);
       if (cached) {
@@ -10850,9 +10869,9 @@ export class CampanasController {
       }
 
       // PASO 1: Resolver fechas de la catorcena pedida (1 query)
-      let inicioFiltro: Date | null = null;
-      let finFiltro: Date | null = null;
-      if (yearInicio && catorcenaInicio && yearFin && catorcenaFin) {
+      let inicioFiltro: Date | null = rangoFechas?.inicio ?? null;
+      let finFiltro: Date | null = rangoFechas?.fin ?? null;
+      if (!PERIODOS_LIBRES && yearInicio && catorcenaInicio && yearFin && catorcenaFin) {
         const [catRange] = await prisma.$queryRawUnsafe<{ inicio_filtro: Date | null; fin_filtro: Date | null }[]>(`
           SELECT
             (SELECT fecha_inicio FROM catorcenas WHERE año = ? AND numero_catorcena = ? LIMIT 1) AS inicio_filtro,
