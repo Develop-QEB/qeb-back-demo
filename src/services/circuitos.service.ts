@@ -7,6 +7,7 @@
 import { Prisma, PrismaClient } from '@prisma/client';
 import { parseCircuitoDigital } from '../lib/circuitos';
 import { registrarReservaCreada } from './conflictos-live.service';
+import { PERIODOS_LIBRES } from '../config/demo';
 
 const prisma = new PrismaClient();
 
@@ -498,7 +499,7 @@ export async function validarFechaEnPeriodoCara(
   const iniDay = toDay(cara.inicio_periodo);
   const finDay = toDay(cara.fin_periodo);
   if (fiDay < iniDay || fiDay > finDay) {
-    return `La fecha de reserva (${fiDay}) está fuera del periodo de la cara (${iniDay} a ${finDay}). Selecciona una catorcena dentro del circuito.`;
+    return `La fecha de reserva (${fiDay}) está fuera del periodo de la cara (${iniDay} a ${finDay}). Selecciona una fecha dentro del periodo del circuito.`;
   }
   return null;
 }
@@ -531,7 +532,8 @@ export async function resolverCalendarioReserva(
   let ini = new Date(fechaInicio);
   let fin = new Date(fechaFin);
 
-  if (!esMensual) {
+  // Demo (PERIODOS_LIBRES): nunca se ancla a catorcenas; se respeta el rango.
+  if (!esMensual && !PERIODOS_LIBRES) {
     const cat = await client.catorcenas.findFirst({
       where: { fecha_inicio: { lte: ini }, fecha_fin: { gte: ini } },
       select: { fecha_inicio: true, fecha_fin: true },
@@ -576,6 +578,8 @@ export async function anclarPeriodoCatorcena(
 ): Promise<{ inicio: Date; fin: Date }> {
   const inicio = new Date(fechaInicio);
   const fin = new Date(fechaFin);
+  // Demo (PERIODOS_LIBRES): el periodo de la cara se respeta tal cual.
+  if (PERIODOS_LIBRES) return { inicio, fin };
 
   let mensual = esMensual;
   if (mensual === undefined) {

@@ -3,7 +3,7 @@ import { createServer } from 'http';
 import app from './app';
 import prisma from './utils/prisma';
 import { initializeSocket } from './config/socket';
-import { AUTORIZACIONES_DIRECCION_HABILITADAS } from './config/demo';
+import { AUTORIZACIONES_DIRECCION_HABILITADAS, PERIODOS_LIBRES } from './config/demo';
 import { enviarResumenAutorizacionesPendientes, depurarTareasAutorizacionResueltas } from './services/autorizacion.service';
 import { detectarYLimpiarZombis } from './services/zombi-monitor.service';
 import { enviarRecordatoriosPendientes, enviarRecordatoriosActividadComercial } from './services/recordatorios.service';
@@ -162,34 +162,9 @@ async function main() {
           console.error('[CicloStatusCampanas] Error en ejecucion inicial:', err);
         });
 
-      // Monitor de conflictos de ocupacion sobre las catorcenas vigentes.
-      // Corre CADA HORA: la deteccion es una query agregada (~2s sobre el
-      // inventario completo). Solo cuenta reservas FIRMES; notifica SOLO lo
-      // nuevo (estado en `conflictos_ocupacion`) en un digest por persona, y
-      // auto-limpia duplicados y choques (en choques conserva la venta mas
-      // antigua). `monitorEnCurso` evita corridas encimadas.
-      {
-        let monitorEnCurso = false;
-        const MONITOR_INTERVALO_MS = 60 * 60 * 1000; // 1 hora
-        setInterval(() => {
-          if (monitorEnCurso) {
-            console.warn('[MonitorConflictos] corrida anterior sigue activa; se salta esta.');
-            return;
-          }
-          monitorEnCurso = true;
-          ejecutarMonitorConflictos()
-            .then(r => console.log(`[MonitorConflictos] detectados=${r.detectados} nuevos=${r.nuevos} (choque=${r.nuevosChoque} dup=${r.nuevosDuplicado}) resueltos=${r.resueltos} avisados=${r.notificados}`))
-            .catch((err: unknown) => console.error('[MonitorConflictos] Error en corrida horaria:', err))
-            .finally(() => { monitorEnCurso = false; });
-        }, MONITOR_INTERVALO_MS);
-      }
-      // Al arrancar corre SIN notificar (y sin limpiar): siembra el estado con
-      // lo que ya existe para que el primer aviso real sea de lo nuevo.
-      ejecutarMonitorConflictos({ notificar: false })
-        .then(r => console.log(`[MonitorConflictos] siembra inicial: ${r.detectados} conflictos registrados sin notificar`))
-        .catch((err: unknown) => {
-          console.error('[MonitorConflictos] Error en ejecucion inicial:', err);
-        });
+      // (El monitor de conflictos de ocupación se programa UNA sola vez, más
+      // abajo. Aquí había un segundo bloque duplicado que corría con limpieza
+      // automática, contra la decisión del 2026-09-02; se quitó en el demo.)
 
       // Liberacion de reservas por Criterio 1 (30 dias). Cada dia a las 2am CDMX
       // (hora valle) libera las reservas de inventario de las propuestas creadas
@@ -219,7 +194,8 @@ async function main() {
       // genera mas notificaciones: el estado en `conflictos_ocupacion` hace que
       // solo se avise lo NUEVO, en un solo digest por persona.
       // `guardado` evita corridas encimadas si una se alarga o la BD se pone lenta.
-      {
+      // Demo (PERIODOS_LIBRES): el monitor trabaja por catorcena, así que no corre.
+      if (!PERIODOS_LIBRES) {
         let monitorEnCurso = false;
         const MONITOR_INTERVALO_MS = 60 * 60 * 1000; // 1 hora
         setInterval(() => {
@@ -236,14 +212,14 @@ async function main() {
             .catch((err: unknown) => console.error('[MonitorConflictos] Error en corrida horaria:', err))
             .finally(() => { monitorEnCurso = false; });
         }, MONITOR_INTERVALO_MS);
+        // Al arrancar corre SIN notificar: siembra el estado con lo que ya existe
+        // para que el primer aviso real sea solo de lo que aparezca despues.
+        ejecutarMonitorConflictos({ notificar: false })
+          .then(r => console.log(`[MonitorConflictos] siembra inicial: ${r.detectados} conflictos registrados sin notificar`))
+          .catch((err: unknown) => {
+            console.error('[MonitorConflictos] Error en ejecucion inicial:', err);
+          });
       }
-      // Al arrancar corre SIN notificar: siembra el estado con lo que ya existe
-      // para que el primer aviso real sea solo de lo que aparezca despues.
-      ejecutarMonitorConflictos({ notificar: false })
-        .then(r => console.log(`[MonitorConflictos] siembra inicial: ${r.detectados} conflictos registrados sin notificar`))
-        .catch((err: unknown) => {
-          console.error('[MonitorConflictos] Error en ejecucion inicial:', err);
-        });
     }
   } catch (error) {
     console.error('[DB] Could not connect to database after all retries:', error);

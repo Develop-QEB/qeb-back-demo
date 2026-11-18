@@ -13,7 +13,7 @@ import {
   aprobarFiltroDg,
   rechazarFiltroDgComoCorreccion,
 } from '../services/autorizacion.service';
-import { AUTORIZACIONES_DIRECCION_HABILITADAS } from '../config/demo';
+import { AUTORIZACIONES_DIRECCION_HABILITADAS, PERIODOS_LIBRES } from '../config/demo';
 import { autoReservarCircuitoSiAplica } from '../services/circuitos.service';
 import { isCircuitoDigital } from '../lib/circuitos';
 import { bonifCaraOverride } from '../utils/bonifCara';
@@ -1733,6 +1733,14 @@ export class SolicitudesController {
   }
 
   async getCatorcenas(req: AuthRequest, res: Response): Promise<void> {
+    // Demo (PERIODOS_LIBRES): no hay catorcenas. Solo se exponen los años para
+    // los selectores de periodo (del año pasado a tres años adelante).
+    if (PERIODOS_LIBRES) {
+      const actual = new Date().getFullYear();
+      const years = Array.from({ length: 5 }, (_, i) => actual + 3 - i);
+      res.json({ success: true, data: [], years });
+      return;
+    }
     try {
       const year = req.query.year as string;
 
@@ -2448,7 +2456,7 @@ export class SolicitudesController {
             status: 'Pendiente',
             id_propuesta: propuesta.id,
             articulo,
-            tipo_periodo: tipo_periodo || 'catorcena',
+            tipo_periodo: PERIODOS_LIBRES ? 'mensual' : (tipo_periodo || 'catorcena'),
           },
         });
 
@@ -2605,7 +2613,7 @@ export class SolicitudesController {
             fechaFin: new Date(cara.fin_periodo),
             esBf: esBfArt,
             cantidad: tieneGrupoBf && cantidadReal > 0 ? cantidadReal : undefined,
-            tipoPeriodo: tipo_periodo === 'mensual' ? 'mensual' : 'catorcena',
+            tipoPeriodo: PERIODOS_LIBRES || tipo_periodo === 'mensual' ? 'mensual' : 'catorcena',
           });
           if (autoRes) {
             console.log(`[circuitos] solicitudCara ${solicitudCara.id} auto-reservó ${autoRes.reservadas} inventarios`);
@@ -3775,7 +3783,7 @@ export class SolicitudesController {
               precio: totalInversion,
               contacto: asignadosStr,
               articulo,
-              tipo_periodo: tipo_periodo || 'catorcena',
+              tipo_periodo: PERIODOS_LIBRES ? 'mensual' : (tipo_periodo || 'catorcena'),
             },
           });
         }
@@ -4070,7 +4078,7 @@ export class SolicitudesController {
               fechaFin: new Date(cara.fin_periodo),
               esBf: esBfArtUpd,
               cantidad: tieneGrupoBfUpd && cantidadRealUpd > 0 ? cantidadRealUpd : undefined,
-              tipoPeriodo: tipo_periodo === 'mensual' ? 'mensual' : 'catorcena',
+              tipoPeriodo: PERIODOS_LIBRES || tipo_periodo === 'mensual' ? 'mensual' : 'catorcena',
             });
             if (autoRes) {
               console.log(`[circuitos] update: solicitudCara ${createdCara.id} auto-reservó ${autoRes.reservadas} inventarios`);
