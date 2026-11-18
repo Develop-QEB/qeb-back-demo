@@ -2324,7 +2324,7 @@ export class CampanasController {
             }
             if (reservasSoltadasPorChoque > 0) addC('Reservas liberadas por choque', '', String(reservasSoltadasPorChoque));
             if (asignados !== undefined && asignados !== propuesta?.asignado) addC('Asignados', propuesta?.asignado, asignados);
-            if (IMU !== undefined) addC('IMU', '', IMU ? 'Sí' : 'No');
+            if (IMU !== undefined) addC('Impresión incluida', '', IMU ? 'Sí' : 'No');
             if (cuic !== undefined) addC('CUIC', '', String(cuic));
             if (marca_nombre !== undefined) addC('Marca', '', marca_nombre);
 
@@ -13473,21 +13473,6 @@ export class CampanasController {
       if (sinAutorizacion) {
         const r = await ejecutarEliminacionCarasCampana(idsToDelete, req.user?.nombre || 'Usuario');
         res.json({ success: true, message: 'Cara eliminada', eliminadas: r.eliminadas });
-        return;
-      }
-
-      // Excepción puntual: Luis Alberto Flores Pedraza, y SOLO para artículos de
-      // CORTESÍA (prefijo CT-), no pasa por autorización — borra al momento.
-      // (Pedido de negocio; aplica solo a ese usuario y solo a sus cortesías.)
-      const normNombreUsr = (s: string | null | undefined): string =>
-        (s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim().replace(/\s+/g, ' ');
-      const esLuisCortesias =
-        normNombreUsr(req.user?.nombre) === 'luis alberto flores pedraza' &&
-        carasParaHistorial.length > 0 &&
-        carasParaHistorial.every(c => /^\s*CT-/i.test(String(c.articulo || '')));
-      if (esLuisCortesias) {
-        const r = await ejecutarEliminacionCarasCampana(idsToDelete, req.user?.nombre || 'Usuario');
-        res.json({ success: true, message: 'Cara eliminada (excepción cortesías)', eliminadas: r.eliminadas });
         return;
       }
 

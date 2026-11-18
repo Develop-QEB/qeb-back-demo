@@ -4,7 +4,10 @@ import { AuthRequest } from '../types';
 import { emitToClientes, emitToDashboard, SOCKET_EVENTS } from '../config/socket';
 import { logHistorial } from '../utils/historial';
 
-const SAP_API_URL = process.env.SAP_API_URL || 'https://sap.qeb.mx';
+// Demo: sin integración con SAP. Las consultas de clientes SAP responden vacío
+// y la sincronización responde 410, sin hacer ninguna llamada de red.
+const SAP_HABILITADO = false;
+const SAP_API_URL = '';
 
 // SAP endpoints por base de datos
 const SAP_ENDPOINTS: Record<string, string> = {
@@ -389,6 +392,10 @@ export class ClientesController {
   }
 
   async getSAPClientes(req: AuthRequest, res: Response): Promise<void> {
+    if (!SAP_HABILITADO) {
+      res.json({ success: true, data: [], total: 0, cached: false, sapTotal: 0 });
+      return;
+    }
     try {
       let sapClientes: unknown[] = [];
 
@@ -640,6 +647,10 @@ export class ClientesController {
 
   // Get SAP clients by specific database (CIMU, TEST, TRADE)
   async getSAPClientesByDatabase(req: AuthRequest, res: Response): Promise<void> {
+    if (!SAP_HABILITADO) {
+      res.json({ success: true, data: [], total: 0, cached: false, database: (req.params.database || '').toUpperCase() });
+      return;
+    }
     try {
       const database = (req.params.database || 'CIMU').toUpperCase();
       if (!['CIMU', 'TEST', 'TRADE', 'UDC'].includes(database)) {
@@ -723,6 +734,10 @@ export class ClientesController {
   // solicitudes con ese cliente_id). Solo rol Administrador o DEV.
   // ===========================================================================
   async syncPreview(req: AuthRequest, res: Response): Promise<void> {
+    if (!SAP_HABILITADO) {
+      res.status(410).json({ success: false, error: 'La sincronización con SAP no está disponible.' });
+      return;
+    }
     try {
       // 1. Traer SAP de las DBs activas (CIMU + TRADE + UDC) con cache.
       const [sapCimu, sapTrade, sapUdc] = await Promise.all([
@@ -819,6 +834,10 @@ export class ClientesController {
   }
 
   async syncApply(req: AuthRequest, res: Response): Promise<void> {
+    if (!SAP_HABILITADO) {
+      res.status(410).json({ success: false, error: 'La sincronización con SAP no está disponible.' });
+      return;
+    }
     try {
       const clienteId = parseInt(req.params.id, 10);
       if (!clienteId) {
@@ -1015,6 +1034,7 @@ function normalize(v: unknown, tipo: 'string' | 'number'): unknown {
 }
 
 async function fetchSapClientesPorDb(database: string): Promise<unknown[]> {
+  if (!SAP_HABILITADO) return [];
   const cache = sapCaches[database];
   const now = Date.now();
   if (cache && now - cache.timestamp < CACHE_DURATION) return cache.data;

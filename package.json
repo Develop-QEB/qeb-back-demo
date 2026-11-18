@@ -10,7 +10,6 @@
     "start": "rm -rf dist && tsc && node dist/server.js",
     "prisma:pull": "prisma db pull",
     "prisma:generate": "prisma generate",
-    "migrate:base64:spaces": "ts-node src/scripts/migrate-base64-to-spaces.ts",
     "seed": "ts-node prisma/seed.ts"
   },
   "keywords": [],
