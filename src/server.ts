@@ -3,6 +3,7 @@ import { createServer } from 'http';
 import app from './app';
 import prisma from './utils/prisma';
 import { initializeSocket } from './config/socket';
+import { AUTORIZACIONES_DIRECCION_HABILITADAS } from './config/demo';
 import { enviarResumenAutorizacionesPendientes, depurarTareasAutorizacionResueltas } from './services/autorizacion.service';
 import { detectarYLimpiarZombis } from './services/zombi-monitor.service';
 import { enviarRecordatoriosPendientes, enviarRecordatoriosActividadComercial } from './services/recordatorios.service';
@@ -101,14 +102,18 @@ async function main() {
         console.error('[AutoTicket] Error en procesamiento inicial:', err);
       });
 
-      // Depurar tareas de autorización resueltas al arrancar
-      depurarTareasAutorizacionResueltas().catch((err: unknown) => {
-        console.error('[DepurarAutorizaciones] Error en depuración inicial:', err);
-      });
+      // Demo: sin autorizaciones de Dirección no corren la depuración de tareas
+      // ni el resumen de pendientes por correo a directores.
+      if (AUTORIZACIONES_DIRECCION_HABILITADAS) {
+        // Depurar tareas de autorización resueltas al arrancar
+        depurarTareasAutorizacionResueltas().catch((err: unknown) => {
+          console.error('[DepurarAutorizaciones] Error en depuración inicial:', err);
+        });
 
-      // Programar resumen diario de autorizaciones pendientes a directores (9am y 4pm CDMX)
-      programarDiario(9, 'ResumenAutorizaciones 09:00', enviarResumenAutorizacionesPendientes);
-      programarDiario(16, 'ResumenAutorizaciones 16:00', enviarResumenAutorizacionesPendientes);
+        // Programar resumen diario de autorizaciones pendientes a directores (9am y 4pm CDMX)
+        programarDiario(9, 'ResumenAutorizaciones 09:00', enviarResumenAutorizacionesPendientes);
+        programarDiario(16, 'ResumenAutorizaciones 16:00', enviarResumenAutorizacionesPendientes);
+      }
 
       // Detectar y limpiar reservas zombi cada día (3am CDMX, hora valle).
       // Soft-deletea las que NO tienen APS y loguea las que SÍ para revisión manual
@@ -117,7 +122,9 @@ async function main() {
 
       // Depurar tareas de autorización + reparar huérfanos (caras pendientes
       // sin tarea visible para DG/DCM). 4am CDMX, antes de que el equipo abra.
-      programarDiario(4, 'DepurarAutorizaciones 04:00', async () => { await depurarTareasAutorizacionResueltas(); });
+      if (AUTORIZACIONES_DIRECCION_HABILITADAS) {
+        programarDiario(4, 'DepurarAutorizaciones 04:00', async () => { await depurarTareasAutorizacionResueltas(); });
+      }
 
       // Recordatorios de historial (Acciones Manuales con fecha programada).
       // Cada dia a las 8am CDMX revisa entradas listas para notificar segun

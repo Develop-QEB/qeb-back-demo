@@ -18,6 +18,7 @@ import {
   TIPO_AUTORIZACION_ELIMINACION,
   getSapDatabaseDePropuesta
 } from '../services/autorizacion.service';
+import { AUTORIZACIONES_DIRECCION_HABILITADAS, AUTORIZACION_ELIMINACION_HABILITADA } from '../config/demo';
 import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, resolverCalendarioReserva, anclarPeriodoCatorcena } from '../services/circuitos.service';
 import { aplicarHookRecepcion, aplicarHookInstalacion, registrarMovimiento } from '../services/almacenArtes.service';
 import { normalizaHoraHHMM } from '../utils/dateHelper';
@@ -71,6 +72,8 @@ export function describirBloqueoAutorizacionCara(
   autorizacionDg: string | null | undefined,
   autorizacionDcm: string | null | undefined,
 ): string | null {
+  // Demo: sin autorizaciones de Dirección ninguna cara queda bloqueada.
+  if (!AUTORIZACIONES_DIRECCION_HABILITADAS) return null;
   const motivos: string[] = [];
   const dg = (autorizacionDg || 'aprobado').toLowerCase();
   const dcm = (autorizacionDcm || 'aprobado').toLowerCase();
@@ -13469,7 +13472,9 @@ export class CampanasController {
 
       // Bypass de autorización (uso INTERNO: reemplazo de par BF en edición). Borra
       // al momento — mismo efecto que antes. El borrado normal del usuario NO lo pasa.
-      const sinAutorizacion = req.query.sinAutorizacion === 'true' || req.body?.sinAutorizacion === true;
+      // Demo: sin autorización de eliminación, todo borrado es directo.
+      const sinAutorizacion = !AUTORIZACION_ELIMINACION_HABILITADA
+        || req.query.sinAutorizacion === 'true' || req.body?.sinAutorizacion === true;
       if (sinAutorizacion) {
         const r = await ejecutarEliminacionCarasCampana(idsToDelete, req.user?.nombre || 'Usuario');
         res.json({ success: true, message: 'Cara eliminada', eliminadas: r.eliminadas });

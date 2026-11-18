@@ -11,6 +11,7 @@ import {
   conservarAprobacionSiIncrementa,
   getSapDatabaseDePropuesta
 } from '../services/autorizacion.service';
+import { AUTORIZACIONES_DIRECCION_HABILITADAS } from '../config/demo';
 import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, validarFechaEnPeriodoCara, resolverCalendarioReserva, anclarPeriodoCatorcena } from '../services/circuitos.service';
 import { getEspaciosBloqueados, createReservaConLock, venderReservasPropuestaConGuardian, VentaConflictoError, DesplazadaInfo, notificarReservasDesplazadas, ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL, esInventarioNoUtilizable, bloquearCircuitoPropuesta, desbloquearCircuitoPropuesta } from '../services/inventario-bloqueo.service';
 import { evaluarCompletadoSeguro, evaluarCompletadoPorReservasSeguro } from '../services/circuito-completado.service';
@@ -3518,8 +3519,9 @@ export class PropuestasController {
         });
         if (caraToReserve) {
           esCortesia = caraToReserve.cortesia === 1;
-          const pendingDg = caraToReserve.autorizacion_dg === 'pendiente';
-          const pendingDcm = caraToReserve.autorizacion_dcm === 'pendiente';
+          // Demo: sin autorizaciones de Dirección no se bloquea por pendientes.
+          const pendingDg = AUTORIZACIONES_DIRECCION_HABILITADAS && caraToReserve.autorizacion_dg === 'pendiente';
+          const pendingDcm = AUTORIZACIONES_DIRECCION_HABILITADAS && caraToReserve.autorizacion_dcm === 'pendiente';
           if (pendingDg || pendingDcm) {
             const reasons = [];
             if (pendingDg) reasons.push('Dirección General');

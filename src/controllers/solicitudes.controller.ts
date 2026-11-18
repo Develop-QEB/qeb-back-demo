@@ -12,6 +12,7 @@ import {
   aprobarFiltroDg,
   rechazarFiltroDgComoCorreccion,
 } from '../services/autorizacion.service';
+import { AUTORIZACIONES_DIRECCION_HABILITADAS } from '../config/demo';
 import { autoReservarCircuitoSiAplica } from '../services/circuitos.service';
 import { isCircuitoDigital } from '../lib/circuitos';
 import { bonifCaraOverride } from '../utils/bonifCara';
@@ -3666,7 +3667,7 @@ export class SolicitudesController {
       // existentes y metadatos sí se permite; solo se rechaza una adición neta
       // (llegan más circuitos que los guardados). El front ya bloquea el botón;
       // esto es el candado de servidor (no se puede saltar por API directa).
-      if (propuesta && Array.isArray(caras)) {
+      if (AUTORIZACIONES_DIRECCION_HABILITADAS && propuesta && Array.isArray(caras)) {
         const carasActuales = await prisma.solicitudCaras.findMany({
           where: { idquote: propuesta.id.toString() },
           select: { autorizacion_dg: true, autorizacion_dcm: true },
@@ -3920,8 +3921,10 @@ export class SolicitudesController {
 
           // Helper: computa autorizacion y overrides de BF/CF/CT para una cara.
           const buildDataCara = async (cara: any, oldMatch: typeof oldCaras[number] | undefined) => {
-            let autorizacion_dg = cara.autorizacion_dg || '';
-            let autorizacion_dcm = cara.autorizacion_dcm || '';
+            // Demo: sin autorizaciones de Dirección se ignora el estado que mande
+            // el front (p.ej. 'pendiente'/'correccion' heredados) y queda aprobado.
+            let autorizacion_dg = AUTORIZACIONES_DIRECCION_HABILITADAS ? (cara.autorizacion_dg || '') : 'aprobado';
+            let autorizacion_dcm = AUTORIZACIONES_DIRECCION_HABILITADAS ? (cara.autorizacion_dcm || '') : 'aprobado';
             if (!autorizacion_dg && !autorizacion_dcm) {
               const artUpdUpper = (cara.articulo || '').toUpperCase();
               const isRtUpd = !!cara.grupo_rt_bf && !artUpdUpper.startsWith('BF') && !artUpdUpper.startsWith('CF');

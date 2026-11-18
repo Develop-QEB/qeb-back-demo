@@ -1,6 +1,7 @@
 import prisma from '../utils/prisma';
 import { emitToAll, SOCKET_EVENTS } from '../config/socket';
 import { correoPermitido } from '../utils/correoPrefs';
+import { AUTORIZACIONES_DIRECCION_HABILITADAS } from '../config/demo';
 import nodemailer from 'nodemailer';
 
 const transporter = nodemailer.createTransport({
@@ -370,6 +371,17 @@ export async function getSapDatabaseDePropuesta(propuestaId: number): Promise<st
  * Ahora retorna dos estados independientes: autorizacion_dg y autorizacion_dcm
  */
 export async function calcularEstadoAutorizacion(cara: CaraData, userId?: number): Promise<EstadoAutorizacionResult> {
+  // Demo: sin autorizaciones de Dirección, todo circuito queda aprobado.
+  if (!AUTORIZACIONES_DIRECCION_HABILITADAS) {
+    const totalCarasDemo = cara.caras + (Number(cara.bonificacion) || 0);
+    return {
+      autorizacion_dg: 'aprobado',
+      autorizacion_dcm: 'aprobado',
+      tarifa_efectiva: totalCarasDemo > 0 ? cara.costo / totalCarasDemo : 0,
+      total_caras: totalCarasDemo,
+    };
+  }
+
   console.log('[calcularEstadoAutorizacion] Datos recibidos:', {
     ciudad: cara.ciudad,
     estado: cara.estado,
@@ -702,6 +714,11 @@ export async function verificarCarasPendientes(idquote: string): Promise<{
   pendientesDg: number[];
   pendientesDcm: number[];
 }> {
+  // Demo: sin autorizaciones, nada queda pendiente (aunque haya datos heredados).
+  if (!AUTORIZACIONES_DIRECCION_HABILITADAS) {
+    return { tienePendientes: false, pendientesDg: [], pendientesDcm: [] };
+  }
+
   console.log('[verificarCarasPendientes] Buscando caras con idquote:', idquote);
 
   const caras = await prisma.solicitudCaras.findMany({
@@ -761,6 +778,11 @@ export async function verificarCarasRechazadas(idquote: string): Promise<{
   correccionDg: number[];
   correccionDcm: number[];
 }> {
+  // Demo: sin autorizaciones, nada bloquea (aunque haya datos heredados).
+  if (!AUTORIZACIONES_DIRECCION_HABILITADAS) {
+    return { tieneRechazadas: false, rechazadasDg: [], rechazadasDcm: [], correccionDg: [], correccionDcm: [] };
+  }
+
   const caras = await prisma.solicitudCaras.findMany({
     where: { idquote },
     select: { id: true, autorizacion_dg: true, autorizacion_dcm: true }
@@ -854,6 +876,9 @@ export async function crearTareasAutorizacion(
   origen: 'solicitud' | 'propuesta' | 'campana' = 'solicitud',
   campaniaId?: number
 ): Promise<void> {
+  // Demo: sin autorizaciones de Dirección no se crean tareas.
+  if (!AUTORIZACIONES_DIRECCION_HABILITADAS) return;
+
   // UDC: desde oct-2026 Dirección UDC SÍ tiene tabulador (filas sap_database='UDC'
   // en criterios_autorizacion). Las caras pendientes cuyo formato está en ese
   // tabulador siguen el flujo normal de tareas; el RESTO de UDC (pantallas del
@@ -1840,6 +1865,12 @@ export async function obtenerResumenAutorizacion(idquote: string): Promise<{
   rechazadas: number;
   puedeContinuar: boolean;
 }> {
+  // Demo: sin autorizaciones, todas las caras cuentan como aprobadas.
+  if (!AUTORIZACIONES_DIRECCION_HABILITADAS) {
+    const totalCaras = await prisma.solicitudCaras.count({ where: { idquote } });
+    return { totalCaras, aprobadas: totalCaras, pendientesDg: 0, pendientesDcm: 0, rechazadas: 0, puedeContinuar: true };
+  }
+
   const caras = await prisma.solicitudCaras.findMany({
     where: { idquote },
     select: { autorizacion_dg: true, autorizacion_dcm: true }
