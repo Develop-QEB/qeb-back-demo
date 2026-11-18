@@ -19,7 +19,7 @@ import {
   TIPO_AUTORIZACION_ELIMINACION,
   getSapDatabaseDePropuesta
 } from '../services/autorizacion.service';
-import { AUTORIZACIONES_DIRECCION_HABILITADAS, AUTORIZACION_ELIMINACION_HABILITADA } from '../config/demo';
+import { AUTORIZACIONES_DIRECCION_HABILITADAS, AUTORIZACION_ELIMINACION_HABILITADA, PERIODOS_LIBRES } from '../config/demo';
 import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, resolverCalendarioReserva, anclarPeriodoCatorcena } from '../services/circuitos.service';
 import { aplicarHookRecepcion, aplicarHookInstalacion, registrarMovimiento } from '../services/almacenArtes.service';
 import { normalizaHoraHHMM } from '../utils/dateHelper';
@@ -968,7 +968,7 @@ export class CampanasController {
             COALESCE(SUM((SELECT COUNT(*) FROM reservas r_i
                           WHERE r_i.solicitudCaras_id = sc_i.id AND r_i.deleted_at IS NULL)), 0) AS reservas_validas
           FROM solicitudCaras sc_i
-          INNER JOIN catorcenas cat_i ON sc_i.inicio_periodo >= cat_i.fecha_inicio AND sc_i.fin_periodo <= cat_i.fecha_fin
+          ${PERIODOS_LIBRES ? '' : 'INNER JOIN catorcenas cat_i ON sc_i.inicio_periodo >= cat_i.fecha_inicio AND sc_i.fin_periodo <= cat_i.fecha_fin'}
           INNER JOIN cotizacion ct_i ON sc_i.idquote = CAST(ct_i.id_propuesta AS CHAR) COLLATE utf8mb4_unicode_ci
           WHERE ct_i.id IN (${ctIdPh})
             AND COALESCE(sc_i.articulo, '') NOT LIKE 'IM-%' AND COALESCE(sc_i.articulo, '') NOT LIKE 'ESP%' AND COALESCE(sc_i.articulo, '') NOT LIKE 'ES-%' AND COALESCE(sc_i.articulo, '') NOT LIKE '%-QR' AND COALESCE(sc_i.articulo, '') NOT REGEXP '^CF-?[0-9]'
@@ -1259,8 +1259,9 @@ export class CampanasController {
         solicitudId
           ? prisma.$queryRawUnsafe<any[]>(
               `SELECT
-                cat.numero_catorcena as catorcena,
-                cat.año as anio,
+                ${PERIODOS_LIBRES
+                  ? "NULL as catorcena, YEAR(sc.inicio_periodo) as anio, DATE_FORMAT(sc.inicio_periodo, '%Y-%m-%d') as inicio_periodo, DATE_FORMAT(sc.fin_periodo, '%Y-%m-%d') as fin_periodo,"
+                  : 'cat.numero_catorcena as catorcena, cat.año as anio,'}
                 sc.id as sc_id,
                 sc.articulo,
                 sc.ciudad,
@@ -1273,10 +1274,10 @@ export class CampanasController {
                  WHERE r2.solicitudCaras_id = sc.id AND r2.deleted_at IS NULL
                 ) as reservas_count
               FROM solicitudCaras sc
-              INNER JOIN catorcenas cat ON sc.inicio_periodo >= cat.fecha_inicio AND sc.fin_periodo <= cat.fecha_fin
+              ${PERIODOS_LIBRES ? '' : 'INNER JOIN catorcenas cat ON sc.inicio_periodo >= cat.fecha_inicio AND sc.fin_periodo <= cat.fecha_fin'}
               WHERE sc.idquote = ?
                 AND COALESCE(sc.articulo, '') NOT LIKE 'IM-%' AND COALESCE(sc.articulo, '') NOT LIKE 'ESP%' AND COALESCE(sc.articulo, '') NOT LIKE 'ES-%' AND COALESCE(sc.articulo, '') NOT LIKE '%-QR' AND COALESCE(sc.articulo, '') NOT REGEXP '^CF-?[0-9]'
-              ORDER BY cat.año, cat.numero_catorcena, sc.articulo`,
+              ORDER BY ${PERIODOS_LIBRES ? 'sc.inicio_periodo, sc.fin_periodo' : 'cat.año, cat.numero_catorcena'}, sc.articulo`,
               solicitudId
             )
           : Promise.resolve([] as any[]),
@@ -1310,12 +1311,14 @@ export class CampanasController {
       let incompletenessDetail: any[] = [];
       if (detailResult.length > 0) {
         const byCat: Record<string, any> = {};
+        // Demo (PERIODOS_LIBRES): agrupa por periodo (rango de fechas del circuito).
         for (const r of detailResult) {
-          const key = `${r.anio}-${r.catorcena}`;
+          const key = PERIODOS_LIBRES ? `${r.inicio_periodo}|${r.fin_periodo}` : `${r.anio}-${r.catorcena}`;
           if (!byCat[key]) {
             byCat[key] = {
-              catorcena: Number(r.catorcena),
+              catorcena: PERIODOS_LIBRES ? null : Number(r.catorcena),
               anio: Number(r.anio),
+              ...(PERIODOS_LIBRES ? { inicio_periodo: r.inicio_periodo, fin_periodo: r.fin_periodo } : {}),
               caras_esperadas: 0,
               reservas_count: 0,
               grupos: [],

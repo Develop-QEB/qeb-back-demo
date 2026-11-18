@@ -827,7 +827,7 @@ export class PropuestasController {
                  COALESCE(SUM((SELECT COUNT(*) FROM reservas r
                                WHERE r.solicitudCaras_id = sc.id AND r.deleted_at IS NULL)), 0) AS reservas_validas
           FROM solicitudCaras sc
-          INNER JOIN catorcenas cat ON sc.inicio_periodo >= cat.fecha_inicio AND sc.fin_periodo <= cat.fecha_fin
+          ${PERIODOS_LIBRES ? '' : 'INNER JOIN catorcenas cat ON sc.inicio_periodo >= cat.fecha_inicio AND sc.fin_periodo <= cat.fecha_fin'}
           WHERE sc.idquote IN (${placeholders})
             AND COALESCE(sc.articulo, '') NOT LIKE 'IM-%' AND COALESCE(sc.articulo, '') NOT LIKE 'ESP%' AND COALESCE(sc.articulo, '') NOT LIKE 'ES-%' AND COALESCE(sc.articulo, '') NOT LIKE '%-QR' AND COALESCE(sc.articulo, '') NOT REGEXP '^CF-[0-9]'
           GROUP BY sc.idquote
@@ -895,8 +895,9 @@ export class PropuestasController {
 
       const detailResult = await prisma.$queryRawUnsafe<any[]>(
         `SELECT
-          cat.numero_catorcena as catorcena,
-          cat.año as anio,
+          ${PERIODOS_LIBRES
+            ? "NULL as catorcena, YEAR(sc.inicio_periodo) as anio, DATE_FORMAT(sc.inicio_periodo, '%Y-%m-%d') as inicio_periodo, DATE_FORMAT(sc.fin_periodo, '%Y-%m-%d') as fin_periodo,"
+            : 'cat.numero_catorcena as catorcena, cat.año as anio,'}
           sc.articulo,
           sc.ciudad,
           (sc.caras + sc.bonificacion) as caras_esperadas,
@@ -904,21 +905,23 @@ export class PropuestasController {
            WHERE r2.solicitudCaras_id = sc.id AND r2.deleted_at IS NULL
           ) as reservas_count
         FROM solicitudCaras sc
-        INNER JOIN catorcenas cat ON sc.inicio_periodo >= cat.fecha_inicio AND sc.fin_periodo <= cat.fecha_fin
+        ${PERIODOS_LIBRES ? '' : 'INNER JOIN catorcenas cat ON sc.inicio_periodo >= cat.fecha_inicio AND sc.fin_periodo <= cat.fecha_fin'}
         WHERE sc.idquote = ?
           AND COALESCE(sc.articulo, '') NOT LIKE 'IM-%' AND COALESCE(sc.articulo, '') NOT LIKE 'ESP%' AND COALESCE(sc.articulo, '') NOT LIKE 'ES-%' AND COALESCE(sc.articulo, '') NOT LIKE '%-QR' AND COALESCE(sc.articulo, '') NOT REGEXP '^CF-[0-9]'
-        ORDER BY cat.año, cat.numero_catorcena, sc.articulo`,
+        ORDER BY ${PERIODOS_LIBRES ? 'sc.inicio_periodo, sc.fin_periodo' : 'cat.año, cat.numero_catorcena'}, sc.articulo`,
         String(propuestaId),
       );
 
       // Agrupar por catorcena — mismo post-procesamiento que campañas.
+      // Demo (PERIODOS_LIBRES): agrupa por periodo (rango de fechas del circuito).
       const byCat: Record<string, any> = {};
       for (const r of detailResult) {
-        const key = `${r.anio}-${r.catorcena}`;
+        const key = PERIODOS_LIBRES ? `${r.inicio_periodo}|${r.fin_periodo}` : `${r.anio}-${r.catorcena}`;
         if (!byCat[key]) {
           byCat[key] = {
-            catorcena: Number(r.catorcena),
+            catorcena: PERIODOS_LIBRES ? null : Number(r.catorcena),
             anio: Number(r.anio),
+            ...(PERIODOS_LIBRES ? { inicio_periodo: r.inicio_periodo, fin_periodo: r.fin_periodo } : {}),
             caras_esperadas: 0,
             reservas_count: 0,
             grupos: [],
