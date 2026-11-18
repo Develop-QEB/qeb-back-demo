@@ -12,7 +12,7 @@ import {
   conservarAprobacionSiIncrementa,
   getSapDatabaseDePropuesta
 } from '../services/autorizacion.service';
-import { AUTORIZACIONES_DIRECCION_HABILITADAS } from '../config/demo';
+import { AUTORIZACIONES_DIRECCION_HABILITADAS, PERIODOS_LIBRES } from '../config/demo';
 import { etiquetaEstatus } from '../utils/estatusLabels';
 import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, validarFechaEnPeriodoCara, resolverCalendarioReserva, anclarPeriodoCatorcena } from '../services/circuitos.service';
 import { getEspaciosBloqueados, createReservaConLock, venderReservasPropuestaConGuardian, VentaConflictoError, DesplazadaInfo, notificarReservasDesplazadas, ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL, esInventarioNoUtilizable, bloquearCircuitoPropuesta, desbloquearCircuitoPropuesta } from '../services/inventario-bloqueo.service';
@@ -2390,13 +2390,33 @@ export class PropuestasController {
         ).join('\n') : 'Sin catorcenas definidas';
         console.log('tablaCatorcenas:', tablaCatorcenas);
 
+        // Demo (PERIODOS_LIBRES): en vez de catorcenas se listan los periodos
+        // (rangos de fechas) de los circuitos de la campaña.
+        let tablaPeriodos = '';
+        if (PERIODOS_LIBRES) {
+          const periodos = await tx.$queryRawUnsafe<{ inicio_periodo: Date; fin_periodo: Date }[]>(`
+            SELECT DISTINCT sc.inicio_periodo, sc.fin_periodo
+            FROM solicitudCaras sc
+            INNER JOIN cotizacion ct ON sc.idquote = CAST(ct.id_propuesta AS CHAR) COLLATE utf8mb4_unicode_ci
+            WHERE ct.id = ?
+            ORDER BY sc.inicio_periodo, sc.fin_periodo
+          `, cotizacion?.id);
+          const fmtDia = (d: Date) => {
+            const [y, m, dd] = new Date(d).toISOString().slice(0, 10).split('-');
+            return `${dd}/${m}/${y}`;
+          };
+          tablaPeriodos = periodos.length > 0
+            ? periodos.map(p => `${fmtDia(p.inicio_periodo)} – ${fmtDia(p.fin_periodo)}`).join('\n')
+            : 'Sin periodos definidos';
+        }
+
         const contenidoTarea = `
       Cliente: ${solicitud?.razon_social || 'Sin cliente'}
       Campaña: ${campania.nombre}
       Fecha límite: ${cotizacion?.fecha_fin ? new Date(cotizacion.fecha_fin).toLocaleDateString('es-MX') : 'Sin definir'}
 
-      CATORCENAS INCLUIDAS:
-      ${tablaCatorcenas}
+      ${PERIODOS_LIBRES ? 'PERIODOS INCLUIDOS' : 'CATORCENAS INCLUIDAS'}:
+      ${PERIODOS_LIBRES ? tablaPeriodos : tablaCatorcenas}
 
       Ver campaña: ${APP_URL}/campanas/${campania.id}
         `.trim();

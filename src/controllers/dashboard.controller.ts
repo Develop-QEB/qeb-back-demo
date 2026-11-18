@@ -5,6 +5,7 @@ import { cache, CACHE_TTL, CACHE_KEYS } from '../utils/cache';
 import { ESTATUS_INVENTARIO_BLOQUEO_SQL, esInventarioBloqueado } from '../services/inventario-bloqueo.service';
 import { esArticuloBfCf } from '../utils/bonifCara';
 import { computePosteoStats } from '../services/posteo-stats.service';
+import { PERIODOS_LIBRES } from '../config/demo';
 
 // Convierte un valor de query (string, string[], undefined) a array limpio
 // Soporta tanto formato CSV ("a,b,c") como repetido (?x=a&x=b)
@@ -140,9 +141,13 @@ async function resolveCalendarioClauseSql(params: InventoryDetailParams): Promis
   // seleccionada equivale a coincidencia exacta (nada mas cabe completo);
   // una ocupacion que solo solapa (p.ej. mensual sobre una catorcena) NO
   // se muestra.
+  // Demo (PERIODOS_LIBRES): con fechas libres cuenta todo lo que SE TRASLAPA con
+  // el rango (un circuito del 15-nov al 15-dic sí aparece en noviembre).
   const [calendarios, catorcenasMatch] = await Promise.all([
     prisma.calendario.findMany({
-      where: { deleted_at: null, fecha_inicio: { gte: fechaInicio }, fecha_fin: { lte: fechaFin } },
+      where: PERIODOS_LIBRES
+        ? { deleted_at: null, fecha_inicio: { lte: fechaFin }, fecha_fin: { gte: fechaInicio } }
+        : { deleted_at: null, fecha_inicio: { gte: fechaInicio }, fecha_fin: { lte: fechaFin } },
       select: { id: true },
     }),
     prisma.catorcenas.findMany({
@@ -474,12 +479,11 @@ export class DashboardController {
       // completos en el periodo (no por solape). Con una catorcena equivale
       // a coincidencia exacta.
       if (fechaInicio && fechaFin) {
+        // Demo (PERIODOS_LIBRES): por traslape con el rango, no por contenido.
         const calendarios = await prisma.calendario.findMany({
-          where: {
-            deleted_at: null,
-            fecha_inicio: { gte: fechaInicio },
-            fecha_fin: { lte: fechaFin },
-          },
+          where: PERIODOS_LIBRES
+            ? { deleted_at: null, fecha_inicio: { lte: fechaFin }, fecha_fin: { gte: fechaInicio } }
+            : { deleted_at: null, fecha_inicio: { gte: fechaInicio }, fecha_fin: { lte: fechaFin } },
           select: { id: true },
         });
         const calendarioIds = calendarios.map((c) => c.id);
@@ -731,12 +735,11 @@ export class DashboardController {
       // Solo calendarios contenidos completos en el periodo (no solape) —
       // mismo criterio que getStats.
       if (fechaInicio && fechaFin) {
+        // Demo (PERIODOS_LIBRES): por traslape con el rango, no por contenido.
         const calendarios = await prisma.calendario.findMany({
-          where: {
-            deleted_at: null,
-            fecha_inicio: { gte: fechaInicio },
-            fecha_fin: { lte: fechaFin },
-          },
+          where: PERIODOS_LIBRES
+            ? { deleted_at: null, fecha_inicio: { lte: fechaFin }, fecha_fin: { gte: fechaInicio } }
+            : { deleted_at: null, fecha_inicio: { gte: fechaInicio }, fecha_fin: { lte: fechaFin } },
           select: { id: true },
         });
         const calendarioIds = calendarios.map((c) => c.id);

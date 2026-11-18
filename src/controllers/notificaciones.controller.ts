@@ -1,4 +1,5 @@
 import { APP_URL } from '../config/appUrl';
+import { PERIODOS_LIBRES } from '../config/demo';
 import { Response } from 'express';
 import prisma from '../utils/prisma';
 import { cache } from '../utils/cache';
@@ -2942,7 +2943,7 @@ export class NotificacionesController {
       cmp('anio', 'Año', prevContenido.anio, anioValido);
       // Catorcenas: comparamos el array completo. Si solo cambia el array
       // pero no el singular, debe quedar registrado como un solo cambio.
-      cmp('catorcenas', 'Periodo (catorcenas)',
+      cmp('catorcenas', PERIODOS_LIBRES ? 'Periodo (meses)' : 'Periodo (catorcenas)',
         Array.isArray(prevContenido.catorcenas) ? prevContenido.catorcenas : (prevContenido.catorcena ? [prevContenido.catorcena] : []),
         catorcenasValidas);
       cmp('estatus_actividad', 'Estatus', prevContenido.estatus_actividad, estatusActividadValido);
