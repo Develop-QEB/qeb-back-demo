@@ -1,3 +1,4 @@
+import { APP_URL } from '../config/appUrl';
 import { Response } from 'express';
 import prisma from '../utils/prisma';
 import { cache } from '../utils/cache';
@@ -886,7 +887,7 @@ export class NotificacionesController {
                           </table>
                           <table width="100%" cellpadding="0" cellspacing="0">
                             <tr><td align="center">
-                              <a href="https://app.qeb.mx/propuestas?viewId=${tarea.id_propuesta}" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">Ver Propuesta</a>
+                              <a href="${APP_URL}/propuestas?viewId=${tarea.id_propuesta}" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">Ver Propuesta</a>
                             </td></tr>
                           </table>
                         </td></tr>
@@ -973,7 +974,7 @@ export class NotificacionesController {
                           </table>
                           <table width="100%" cellpadding="0" cellspacing="0">
                             <tr><td align="center">
-                              <a href="https://app.qeb.mx/propuestas?viewId=${tarea.id_propuesta}" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">Ver Propuesta</a>
+                              <a href="${APP_URL}/propuestas?viewId=${tarea.id_propuesta}" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">Ver Propuesta</a>
                             </td></tr>
                           </table>
                         </td></tr>

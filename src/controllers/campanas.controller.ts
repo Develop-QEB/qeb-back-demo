@@ -1,3 +1,4 @@
+import { APP_URL } from '../config/appUrl';
 import { Response } from 'express';
 import path from 'path';
 import fs from 'fs';
@@ -2328,7 +2329,7 @@ export class CampanasController {
             if (reservasSoltadasPorChoque > 0) addC('Reservas liberadas por choque', '', String(reservasSoltadasPorChoque));
             if (asignados !== undefined && asignados !== propuesta?.asignado) addC('Asignados', propuesta?.asignado, asignados);
             if (IMU !== undefined) addC('Impresión incluida', '', IMU ? 'Sí' : 'No');
-            if (cuic !== undefined) addC('CUIC', '', String(cuic));
+            if (cuic !== undefined) addC('ID Cliente', '', String(cuic));
             if (marca_nombre !== undefined) addC('Marca', '', marca_nombre);
 
             await prisma.historial.create({
@@ -7555,7 +7556,7 @@ export class CampanasController {
                             <table width="100%" cellpadding="0" cellspacing="0">
                               <tr>
                                 <td align="center">
-                                  <a href="https://app.qeb.mx/campanas/${campanaId}/tareas" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">Ver Orden</a>
+                                  <a href="${APP_URL}/campanas/${campanaId}/tareas" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">Ver Orden</a>
                                 </td>
                               </tr>
                             </table>
@@ -7714,7 +7715,7 @@ export class CampanasController {
                             <table width="100%" cellpadding="0" cellspacing="0">
                               <tr>
                                 <td align="center">
-                                  <a href="https://app.qeb.mx/campanas/${campanaId}/tareas" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">Ver Tarea</a>
+                                  <a href="${APP_URL}/campanas/${campanaId}/tareas" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">Ver Tarea</a>
                                 </td>
                               </tr>
                             </table>
@@ -8384,7 +8385,7 @@ export class CampanasController {
                           </table>
                           <table width="100%" cellpadding="0" cellspacing="0">
                             <tr><td align="center">
-                              <a href="https://app.qeb.mx/propuestas?viewId=${tarea.id_propuesta}" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">Ver Propuesta</a>
+                              <a href="${APP_URL}/propuestas?viewId=${tarea.id_propuesta}" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">Ver Propuesta</a>
                             </td></tr>
                           </table>
                         </td></tr>
@@ -8471,7 +8472,7 @@ export class CampanasController {
                           </table>
                           <table width="100%" cellpadding="0" cellspacing="0">
                             <tr><td align="center">
-                              <a href="https://app.qeb.mx/propuestas?viewId=${tarea.id_propuesta}" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">Ver Propuesta</a>
+                              <a href="${APP_URL}/propuestas?viewId=${tarea.id_propuesta}" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">Ver Propuesta</a>
                             </td></tr>
                           </table>
                         </td></tr>
@@ -8552,7 +8553,7 @@ export class CampanasController {
                         </table>
                         <table width="100%" cellpadding="0" cellspacing="0">
                           <tr><td align="center">
-                            <a href="https://app.qeb.mx/campanas/${tarea.campania_id}/tareas" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">Ver Tarea</a>
+                            <a href="${APP_URL}/campanas/${tarea.campania_id}/tareas" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">Ver Tarea</a>
                           </td></tr>
                         </table>
                       </td></tr>
@@ -12283,7 +12284,7 @@ export class CampanasController {
       if (bloqueadasAps.length > 0) {
         res.status(409).json({
           success: false,
-          error: `${bloqueadasAps.length} reserva(s) tienen APS asignado y no se pueden eliminar (revisar con SAP)`,
+          error: `${bloqueadasAps.length} reserva(s) tienen APS asignado y no se pueden eliminar`,
           bloqueadas: bloqueadasAps.map(r => ({ id: r.id, APS: r.APS })),
         });
         return;

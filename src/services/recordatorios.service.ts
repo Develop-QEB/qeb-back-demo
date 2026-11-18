@@ -1,3 +1,4 @@
+import { APP_URL } from '../config/appUrl';
 import prisma from '../utils/prisma';
 import { emitToHistorial, emitToAll, SOCKET_EVENTS } from '../config/socket';
 import { correoPermitido } from '../utils/correoPrefs';
@@ -25,7 +26,7 @@ async function enviarCorreoRecordatorio(
   const fechaStr = fechaEntrega.toLocaleDateString('es-MX', {
     weekday: 'long', day: '2-digit', month: 'long', year: 'numeric',
   });
-  const frontUrl = process.env.FRONTEND_URL?.split(',')[0]?.trim() || 'https://app.qeb.mx';
+  const frontUrl = APP_URL;
   const linkTarea = `${frontUrl}/notificaciones?tarea=${tareaId}`;
 
   const htmlBody = `

@@ -1875,9 +1875,9 @@ export class DashboardController {
         return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
       };
 
-      const header = ['catorcena', 'periodo_inicio', 'periodo_fin', 'fecha_pase', 'semana',
-        'dia_semana', 'hora_pase', 'propuesta_id', 'campania', 'marca', 'cliente', 'asesor',
-        'tipo_periodo', 'inversion', 'status_antes', 'quien_paso_a_ventas'];
+      const header = ['catorcena', 'periodo_inicio', 'periodo_fin', 'fecha_confirmacion', 'semana',
+        'dia_semana', 'hora_confirmacion', 'propuesta_id', 'campania', 'marca', 'cliente', 'asesor',
+        'tipo_periodo', 'inversion', 'status_antes', 'quien_confirmo_venta'];
       const lines: string[] = [header.join(',')];
 
       for (const r of rows) {
@@ -1922,10 +1922,10 @@ export class DashboardController {
 
       const hoy = new Date().toISOString().slice(0, 10);
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="pase_a_ventas_${hoy}.csv"`);
+      res.setHeader('Content-Disposition', `attachment; filename="ventas_confirmadas_${hoy}.csv"`);
       res.send('﻿' + lines.join('\n')); // BOM para que Excel respete acentos
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Error al generar reporte de pase a ventas';
+      const message = error instanceof Error ? error.message : 'Error al generar reporte de ventas confirmadas';
       res.status(500).json({ success: false, error: message });
     }
   }

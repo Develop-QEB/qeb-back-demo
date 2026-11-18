@@ -1,3 +1,4 @@
+import { APP_URL } from '../config/appUrl';
 import { Response } from 'express';
 import prisma from '../utils/prisma';
 import { AuthRequest } from '../types';
@@ -12,6 +13,7 @@ import {
   getSapDatabaseDePropuesta
 } from '../services/autorizacion.service';
 import { AUTORIZACIONES_DIRECCION_HABILITADAS } from '../config/demo';
+import { etiquetaEstatus } from '../utils/estatusLabels';
 import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, validarFechaEnPeriodoCara, resolverCalendarioReserva, anclarPeriodoCatorcena } from '../services/circuitos.service';
 import { getEspaciosBloqueados, createReservaConLock, venderReservasPropuestaConGuardian, VentaConflictoError, DesplazadaInfo, notificarReservasDesplazadas, ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL, esInventarioNoUtilizable, bloquearCircuitoPropuesta, desbloquearCircuitoPropuesta } from '../services/inventario-bloqueo.service';
 import { evaluarCompletadoSeguro, evaluarCompletadoPorReservasSeguro } from '../services/circuito-completado.service';
@@ -213,7 +215,7 @@ async function enviarCorreoTarea(
                 <table width="100%" cellpadding="0" cellspacing="0">
                   <tr>
                     <td align="center">
-                      <a href="${linkUrl || `https://app.qeb.mx/solicitudes?viewId=${tareaId}`}" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">${datosAdicionales.idCampania ? 'Ver Campaña' : 'Ver Propuesta'}</a>
+                      <a href="${linkUrl || `${APP_URL}/solicitudes?viewId=${tareaId}`}" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">${datosAdicionales.idCampania ? 'Ver Campaña' : 'Ver Propuesta'}</a>
                     </td>
                   </tr>
                 </table>
@@ -371,7 +373,7 @@ async function enviarCorreoNotificacion(
                 <table width="100%" cellpadding="0" cellspacing="0">
                   <tr>
                     <td align="center">
-                      <a href="https://app.qeb.mx/solicitudes?viewId=${solicitudId}" style="display: inline-block; background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(245, 158, 11, 0.4);">Ver en QEB</a>
+                      <a href="${APP_URL}/solicitudes?viewId=${solicitudId}" style="display: inline-block; background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(245, 158, 11, 0.4);">Ver en QEB</a>
                     </td>
                   </tr>
                 </table>
@@ -1132,7 +1134,7 @@ export class PropuestasController {
           if (totalPend > 0) partes.push(`${totalPend} pendiente(s)`);
           res.status(400).json({
             success: false,
-            error: `No se puede cambiar a "${status}": hay circuitos que impiden el cierre — ${partes.join(', ')}. Espera a que direccion resuelva los pendientes antes de continuar.`,
+            error: `No se puede cambiar a "${etiquetaEstatus(status)}": hay circuitos que impiden el cierre — ${partes.join(', ')}. Espera a que direccion resuelva los pendientes antes de continuar.`,
             autorizacion: {
               pendientesDg: autorizacion.pendientesDg.length,
               pendientesDcm: autorizacion.pendientesDcm.length,
@@ -1156,7 +1158,7 @@ export class PropuestasController {
         if (solicitud && (!solicitud.cuic || solicitud.cuic === '0' || solicitud.cuic === 'NULL')) {
           res.status(400).json({
             success: false,
-            error: `No se puede cambiar a "${status}". La solicitud no tiene un cliente con CUIC asignado.`,
+            error: `No se puede cambiar a "${etiquetaEstatus(status)}". La solicitud no tiene un cliente asignado.`,
           });
           return;
         }
@@ -1179,7 +1181,7 @@ export class PropuestasController {
           if (totalCorr > 0) partes.push(`${totalCorr} en correccion`);
           res.status(400).json({
             success: false,
-            error: `No se puede cambiar a "${status}": hay circuitos que impiden el avance — ${partes.join(', ')}. Corrigelos y espera la autorizacion antes de continuar.`,
+            error: `No se puede cambiar a "${etiquetaEstatus(status)}": hay circuitos que impiden el avance — ${partes.join(', ')}. Corrigelos y espera la autorizacion antes de continuar.`,
             autorizacion: {
               pendientesDg: autorizacion.pendientesDg.length,
               pendientesDcm: autorizacion.pendientesDcm.length,
@@ -1282,7 +1284,7 @@ export class PropuestasController {
       // Crear notificaciones para los involucrados
       const nombrePropuesta = cotizacion?.nombre_campania || `Propuesta #${propuestaId}`;
       const tituloNotificacion = `Cambio de estado en propuesta: ${nombrePropuesta}`;
-      const descripcionNotificacion = `${userName} cambió el estado de "${statusAnterior}" a "${status}"${comentario_cambio_status ? ` - ${comentario_cambio_status}` : ''}`;
+      const descripcionNotificacion = `${userName} cambió el estado de "${etiquetaEstatus(statusAnterior)}" a "${etiquetaEstatus(status)}"${comentario_cambio_status ? ` - ${comentario_cambio_status}` : ''}`;
 
       // Recopilar involucrados (sin duplicados, excluyendo al autor)
       const involucrados = new Set<number>();
@@ -1382,7 +1384,7 @@ export class PropuestasController {
                 periodoFin: periodoFinStr,
                 idPropuesta: propuestaId,
               },
-              `https://app.qeb.mx/propuestas?viewId=${propuestaId}`
+              `${APP_URL}/propuestas?viewId=${propuestaId}`
             ).catch(err => console.error('Error enviando correo:', err));
           }
         }
@@ -1454,7 +1456,7 @@ export class PropuestasController {
                 periodoFin: periodoFinStr,
                 idPropuesta: propuestaId,
               },
-              `https://app.qeb.mx/propuestas?viewId=${propuestaId}`
+              `${APP_URL}/propuestas?viewId=${propuestaId}`
             ).catch(err => console.error('Error enviando correo:', err));
           }
         }
@@ -1478,7 +1480,7 @@ export class PropuestasController {
               enviarCorreoNotificacion(
                 propuesta.solicitud_id || 0,
                 `Propuesta ajustada: ${nombrePropuesta}`,
-                `${userName} cambió el estado de la propuesta "${nombrePropuesta}" de "Ajuste Comercial" a "${status}"`,
+                `${userName} cambió el estado de la propuesta "${nombrePropuesta}" de "Ajuste Comercial" a "${etiquetaEstatus(status)}"`,
                 usuarioTrafico.correo_electronico,
                 usuarioTrafico.nombre,
                 {
@@ -1550,7 +1552,7 @@ export class PropuestasController {
           enviarCorreoNotificacion(
             propuesta.solicitud_id || 0,
             `Propuesta atendida: ${nombrePropuesta}`,
-            `${userName} cambió el estado de la propuesta "${nombrePropuesta}" de "Ajuste Cto-Cliente" a "${status}"`,
+            `${userName} cambió el estado de la propuesta "${nombrePropuesta}" de "Ajuste Cto-Cliente" a "${etiquetaEstatus(status)}"`,
             creador.correo_electronico,
             creador.nombre,
             {
@@ -2396,7 +2398,7 @@ export class PropuestasController {
       CATORCENAS INCLUIDAS:
       ${tablaCatorcenas}
 
-      Ver campaña: https://app.qeb.mx/campanas/${campania.id}
+      Ver campaña: ${APP_URL}/campanas/${campania.id}
         `.trim();
 
         // Obtener los IDs de analistas asignados a esta propuesta/solicitud
@@ -2606,7 +2608,7 @@ export class PropuestasController {
                       t.correo_electronico,
                       t.nombre,
                       { cliente: solicitud?.razon_social || undefined, creador: req.user?.nombre || 'Usuario', idCampania: campania.id },
-                      `https://app.qeb.mx/campanas/${campania.id}`
+                      `${APP_URL}/campanas/${campania.id}`
                     ).catch(err => console.error('Error correo Tráfico UDC:', err));
                   }
                 }
@@ -2674,7 +2676,7 @@ export class PropuestasController {
                 periodoFin: periodoFinStr,
                 idCampania: campania.id,
               },
-              `https://app.qeb.mx/campanas/${campania.id}`
+              `${APP_URL}/campanas/${campania.id}`
             ).catch(err => console.error('Error enviando correo:', err));
           }
         }
@@ -2725,7 +2727,7 @@ export class PropuestasController {
       if (error instanceof CircuitoIncompletoError) {
         res.status(409).json({
           success: false,
-          error: 'No se pudo completar el pase a ventas: durante el proceso se desplazaron piezas y uno o más circuitos quedaron incompletos (otra venta se procesó primero). Revisa el inventario y reintenta.',
+          error: 'No se pudo confirmar la venta: durante el proceso se desplazaron piezas y uno o más circuitos quedaron incompletos (otra venta se procesó primero). Revisa el inventario y reintenta.',
           circuitoIncompleto: true,
         });
         return;
@@ -3505,7 +3507,7 @@ export class PropuestasController {
       if (propuesta.status === 'Aprobada' || propuesta.status === 'Pase a ventas') {
         res.status(403).json({
           success: false,
-          error: 'La propuesta ya pasó a ventas. Agrega las reservas desde Campañas.',
+          error: 'La propuesta ya tiene la venta confirmada. Agrega las reservas desde Campañas.',
         });
         return;
       }
@@ -4115,7 +4117,7 @@ export class PropuestasController {
       if (bloqueadasAps.length > 0) {
         res.status(409).json({
           success: false,
-          error: `${bloqueadasAps.length} reserva(s) tienen APS asignado y no se pueden eliminar (revisar con SAP)`,
+          error: `${bloqueadasAps.length} reserva(s) tienen APS asignado y no se pueden eliminar`,
           bloqueadas: bloqueadasAps.map(r => ({ id: r.id, APS: r.APS })),
         });
         return;
@@ -5379,7 +5381,7 @@ export class PropuestasController {
       if (propuestaStatus?.status === 'Aprobada' || propuestaStatus?.status === 'Pase a ventas') {
         res.status(403).json({
           success: false,
-          error: 'La propuesta ya pasó a ventas. Agrega los circuitos desde Campañas.',
+          error: 'La propuesta ya tiene la venta confirmada. Agrega los circuitos desde Campañas.',
         });
         return;
       }

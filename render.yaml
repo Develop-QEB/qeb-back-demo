@@ -16,5 +16,6 @@ services:
         sync: false
       - key: PORT
         value: 3001
-      - key: CORS_ORIGIN
+      # URL del front del demo (CORS y links de correos). Varias separadas por coma.
+      - key: FRONTEND_URL
         sync: false

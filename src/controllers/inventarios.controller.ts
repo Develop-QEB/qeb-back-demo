@@ -1415,7 +1415,7 @@ export class InventariosController {
               id: `pase-${pv.reserva_id}`,
               inventario_id: id,
               tipo_evento: 'venta',
-              accion: 'Pasó a ventas',
+              accion: 'Venta confirmada',
               detalles: [
                 pv.campania_id ? (r?.campana_nombre || `Campaña #${pv.campania_id}`) : null,
                 pv.propuesta_id ? `desde propuesta #${pv.propuesta_id}` : null,

@@ -1019,7 +1019,7 @@ export async function notificarReservasDesplazadas(
               ? `Se reservaron ${totalDesplazadas} ubicación(es) que tenían otras propuestas (${perdedorasResumen.join(', ')}), desplazándolas.`
               : ctx.origen === 'bloqueo'
               ? `El bloqueo de circuito tomó ${totalDesplazadas} ubicación(es) que tenían otras propuestas (${perdedorasResumen.join(', ')}), desplazándolas.`
-              : `El pase a ventas tomó ${totalDesplazadas} ubicación(es) que tenían otras propuestas (${perdedorasResumen.join(', ')}), desplazándolas.`,
+              : `La venta confirmada tomó ${totalDesplazadas} ubicación(es) que tenían otras propuestas (${perdedorasResumen.join(', ')}), desplazándolas.`,
           }),
         },
       });

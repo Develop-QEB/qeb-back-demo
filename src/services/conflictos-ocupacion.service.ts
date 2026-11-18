@@ -790,7 +790,7 @@ export async function limpiarCeldasDuplicadas(
       resultado.omitidas.push({
         inventario_id: celda.inventario_id, anio: celda.anio,
         numero_catorcena: celda.numero_catorcena, tipo: tipoCelda,
-        motivo: `DOBLE VENTA: reserva(s) tentativa(s) #${holdsCampania.map(r => r.id).join(', #')} pertenecen a una campaña ya vendida${dueno} y nunca se marcaron como venta. Decidir con Comercial y SAP, no se limpia solo`,
+        motivo: `DOBLE VENTA: reserva(s) tentativa(s) #${holdsCampania.map(r => r.id).join(', #')} pertenecen a una campaña ya vendida${dueno} y nunca se marcaron como venta. Decidir con Comercial, no se limpia solo`,
       });
       continue;
     }
@@ -806,7 +806,7 @@ export async function limpiarCeldasDuplicadas(
         resultado.omitidas.push({
           inventario_id: celda.inventario_id, anio: celda.anio,
           numero_catorcena: celda.numero_catorcena, tipo: tipoCelda,
-          motivo: `La reserva más nueva ya tiene APS (#${intrusasConAps.map(r => r.id).join(', #')}): revisar con SAP`,
+          motivo: `La reserva más nueva ya tiene APS (#${intrusasConAps.map(r => r.id).join(', #')}): requiere revisión manual`,
         });
         continue;
       }
@@ -816,7 +816,7 @@ export async function limpiarCeldasDuplicadas(
         resultado.omitidas.push({
           inventario_id: celda.inventario_id, anio: celda.anio,
           numero_catorcena: celda.numero_catorcena, tipo: tipoCelda,
-          motivo: `${conAps.length} reservas con APS: requiere revisión manual con SAP`,
+          motivo: `${conAps.length} reservas con APS: requiere revisión manual`,
         });
         continue;
       }
@@ -1283,7 +1283,7 @@ async function notificarConflictos(
     const resto = doblesVentas.length > 8 ? `\n… y ${doblesVentas.length - 8} más.` : '';
     secciones.push(
       `DOBLE VENTA (${doblesVentas.length} ${plural(doblesVentas.length, 'cara', 'caras')}): una campaña ya vendida tiene la cara solo como apartado tentativo ` +
-      `(nunca se marcó Vendido) y otra campaña la vendió en firme encima. No se limpia automáticamente: hay que decidir con Comercial y revisar APS en SAP.\n` +
+      `(nunca se marcó Vendido) y otra campaña la vendió en firme encima. No se limpia automáticamente: hay que decidir con Comercial y revisar el APS.\n` +
       lineas.join('\n') + resto
     );
   }

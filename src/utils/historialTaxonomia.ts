@@ -137,11 +137,11 @@ export const MODULOS: Regla[] = [
     patrones: accionContiene('prueba de color'),
   },
   {
-    value: 'desposteo', label: 'Desposteo', grupo: 'Operaciones SAP',
+    value: 'desposteo', label: 'Desposteo', grupo: 'Operaciones',
     patrones: [...tipoEs('Desposteo'), ...accionContiene('desposteo')],
   },
   {
-    value: 'aps', label: 'APS', grupo: 'Operaciones SAP',
+    value: 'aps', label: 'APS', grupo: 'Operaciones',
     // Nada de contains 'aps' a secas: pegaria en nombres de circuito como
     // "CHIAPAS-12". Solo las frases reales: 'POST APS a SAP', 'Cancelar POST
     // APS', 'Remoción de APS', 'Asignación/Cancelar APS Pre Factura',
@@ -246,7 +246,7 @@ export const CATEGORIAS: Regla[] = [
     patrones: accionContiene('desposteo'),
   },
   {
-    value: 'posteo', label: 'Posteo a SAP', grupo: 'Operaciones',
+    value: 'posteo', label: 'Posteo', grupo: 'Operaciones',
     patrones: accionContiene('post aps', 'post a sap', 'cancelar post'),
   },
   {
@@ -264,7 +264,7 @@ export const CATEGORIAS: Regla[] = [
   {
     value: 'cambio_estado', label: 'Cambio de estado', grupo: 'Flujo',
     patrones: [
-      ...accionEs('Cambio de estado', 'Pasó a ventas', 'Vendida', 'Reservada', 'Atendida', 'Activación', 'Finalización'),
+      ...accionEs('Cambio de estado', 'Pasó a ventas', 'Venta confirmada', 'Vendida', 'Reservada', 'Atendida', 'Activación', 'Finalización'),
       ...accionContiene('cambió status', 'cambio status'),
     ],
   },
@@ -407,7 +407,7 @@ export const whereEtapas = (seleccion: string[]) => whereDe(ETAPAS, seleccion, S
 /** Orden de las secciones en el dropdown (distinto del orden de prioridad). */
 const ORDEN_GRUPOS_MODULO = [
   'Flujo comercial', 'Inventario y espacios', 'Artes y producción',
-  'Operaciones SAP', 'Mapa', 'CRM y soporte', 'Administración', 'Otros',
+  'Operaciones', 'Mapa', 'CRM y soporte', 'Administración', 'Otros',
 ];
 const ORDEN_GRUPOS_CATEGORIA = [
   'Cambios', 'Autorizaciones', 'Flujo', 'Inventario', 'Operaciones', 'Artes', 'Otros',

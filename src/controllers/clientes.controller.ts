@@ -360,7 +360,7 @@ export class ClientesController {
         });
       }
       if (!cliente) {
-        res.status(404).json({ success: false, error: `Ningún cliente local con CUIC=${cuicNum}` });
+        res.status(404).json({ success: false, error: `Ningún cliente con ID ${cuicNum}` });
         return;
       }
       res.json({ success: true, data: cliente });
@@ -495,50 +495,41 @@ export class ClientesController {
     try {
       const clienteData = req.body;
 
-      // Check if CUIC already exists for this sap_database
-      if (clienteData.CUIC) {
-        const existing = await prisma.cliente.findFirst({
-          where: { CUIC: clienteData.CUIC, sap_database: clienteData.sap_database || null },
+      // Demo: alta manual sin SAP. El "ID Cliente" (columna CUIC) es el mismo id
+      // autoincremental del registro: no se repite y apunta a la misma fila en
+      // las consultas que cruzan cliente.id con CUIC. Se ignoran los campos SAP.
+      const texto = (v: unknown): string | null => {
+        const s = v == null ? '' : String(v).trim();
+        return s ? s : null;
+      };
+      const nombre = texto(clienteData.T0_U_Cliente) ?? texto(clienteData.T1_U_Cliente);
+      const razonSocial = texto(clienteData.T0_U_RazonSocial);
+      if (!nombre && !razonSocial) {
+        res.status(400).json({
+          success: false,
+          error: 'Captura el nombre comercial o la razón social del cliente',
         });
-
-        if (existing) {
-          res.status(400).json({
-            success: false,
-            error: `Ya existe un cliente con este CUIC en ${clienteData.sap_database || 'la base de datos'}`,
-          });
-          return;
-        }
+        return;
       }
 
-      const cliente = await prisma.cliente.create({
-        data: {
-          CUIC: clienteData.CUIC,
-          T0_U_IDAsesor: clienteData.T0_U_IDAsesor,
-          T0_U_Asesor: clienteData.T0_U_Asesor,
-          T0_U_IDAgencia: clienteData.T0_U_IDAgencia,
-          T0_U_Agencia: clienteData.T0_U_Agencia,
-          T0_U_Cliente: clienteData.T0_U_Cliente,
-          T0_U_RazonSocial: clienteData.T0_U_RazonSocial,
-          T0_U_IDACA: clienteData.T0_U_IDACA,
-          T1_U_Cliente: clienteData.T1_U_Cliente,
-          T1_U_IDACA: clienteData.T1_U_IDACA,
-          T1_U_IDCM: clienteData.T1_U_IDCM,
-          T1_U_IDMarca: clienteData.T1_U_IDMarca,
-          T1_U_UnidadNegocio: clienteData.T1_U_UnidadNegocio,
-          T1_U_ValidFrom: clienteData.T1_U_ValidFrom ? new Date(clienteData.T1_U_ValidFrom) : null,
-          T1_U_ValidTo: clienteData.T1_U_ValidTo ? new Date(clienteData.T1_U_ValidTo) : null,
-          T2_U_IDCategoria: clienteData.T2_U_IDCategoria,
-          T2_U_Categoria: clienteData.T2_U_Categoria,
-          T2_U_IDCM: clienteData.T2_U_IDCM,
-          T2_U_IDProducto: clienteData.T2_U_IDProducto,
-          T2_U_Marca: clienteData.T2_U_Marca,
-          T2_U_Producto: clienteData.T2_U_Producto,
-          T2_U_ValidFrom: clienteData.T2_U_ValidFrom ? new Date(clienteData.T2_U_ValidFrom) : null,
-          T2_U_ValidTo: clienteData.T2_U_ValidTo ? new Date(clienteData.T2_U_ValidTo) : null,
-          sap_database: clienteData.sap_database || null,
-          card_code: clienteData.card_code || clienteData.ACA_U_SAPCode || null,
-          salesperson_code: clienteData.salesperson_code || clienteData.ASESOR_U_SAPCode_Original || null,
-        },
+      const cliente = await prisma.$transaction(async (tx) => {
+        const creado = await tx.cliente.create({
+          data: {
+            T0_U_Cliente: nombre ?? razonSocial,
+            T0_U_RazonSocial: razonSocial ?? nombre,
+            T1_U_Cliente: nombre ?? razonSocial,
+            T0_U_Asesor: texto(clienteData.T0_U_Asesor),
+            T0_U_Agencia: texto(clienteData.T0_U_Agencia),
+            T1_U_UnidadNegocio: texto(clienteData.T1_U_UnidadNegocio),
+            T2_U_Marca: texto(clienteData.T2_U_Marca),
+            T2_U_Producto: texto(clienteData.T2_U_Producto),
+            T2_U_Categoria: texto(clienteData.T2_U_Categoria),
+            sap_database: null,
+            card_code: null,
+            salesperson_code: null,
+          },
+        });
+        return tx.cliente.update({ where: { id: creado.id }, data: { CUIC: creado.id } });
       });
 
       res.status(201).json({
@@ -558,7 +549,7 @@ export class ClientesController {
       await logHistorial({
         tipo: 'cliente',
         refId: cliente.id,
-        accion: `Creó cliente "${cliente.T0_U_RazonSocial || cliente.CUIC || '?'}" (CUIC ${cliente.CUIC || '?'})`,
+        accion: `Creó cliente "${cliente.T0_U_RazonSocial || cliente.CUIC || '?'}" (ID ${cliente.CUIC || '?'})`,
         usuario: userName,
         usuarioId: req.user?.userId,
         usuarioRol: req.user?.rol,
@@ -620,7 +611,7 @@ export class ClientesController {
       await logHistorial({
         tipo: 'cliente',
         refId: cliente.id,
-        accion: `Eliminó cliente "${cliente.T0_U_RazonSocial || cliente.CUIC || '?'}" (CUIC ${cliente.CUIC || '?'})`,
+        accion: `Eliminó cliente "${cliente.T0_U_RazonSocial || cliente.CUIC || '?'}" (ID ${cliente.CUIC || '?'})`,
         usuario: userName,
         usuarioId: req.user?.userId,
         usuarioRol: req.user?.rol,

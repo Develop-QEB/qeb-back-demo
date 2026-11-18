@@ -1,3 +1,4 @@
+import { APP_URL } from '../config/appUrl';
 import { Response } from 'express';
 import prisma from '../utils/prisma';
 import { AuthRequest } from '../types';
@@ -205,7 +206,7 @@ async function enviarCorreoTarea(
                 <table width="100%" cellpadding="0" cellspacing="0">
                   <tr>
                     <td align="center">
-                      <a href="${linkUrl || `https://app.qeb.mx/solicitudes?viewId=${tareaId}`}" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">${datosAdicionales.idCampania ? 'Ver Campaña' : linkUrl ? 'Ver Propuesta' : 'Ver Solicitud'}</a>
+                      <a href="${linkUrl || `${APP_URL}/solicitudes?viewId=${tareaId}`}" style="display: inline-block; background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(139, 92, 246, 0.4);">${datosAdicionales.idCampania ? 'Ver Campaña' : linkUrl ? 'Ver Propuesta' : 'Ver Solicitud'}</a>
                     </td>
                   </tr>
                 </table>
@@ -363,7 +364,7 @@ async function enviarCorreoNotificacion(
                 <table width="100%" cellpadding="0" cellspacing="0">
                   <tr>
                     <td align="center">
-                      <a href="https://app.qeb.mx/solicitudes?viewId=${solicitudId}" style="display: inline-block; background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(245, 158, 11, 0.4);">Ver en QEB</a>
+                      <a href="${APP_URL}/solicitudes?viewId=${solicitudId}" style="display: inline-block; background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%); color: #ffffff; padding: 14px 40px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; box-shadow: 0 4px 14px rgba(245, 158, 11, 0.4);">Ver en QEB</a>
                     </td>
                   </tr>
                 </table>
@@ -3436,7 +3437,7 @@ export class SolicitudesController {
               periodoFin: periodoFinStr,
               idPropuesta: propuesta?.id || undefined,
             },
-            `https://app.qeb.mx/propuestas?viewId=${propuesta?.id || ''}`
+            `${APP_URL}/propuestas?viewId=${propuesta?.id || ''}`
           ).catch(err => console.error('Error enviando correo:', err));
         }
       }
@@ -3495,7 +3496,7 @@ export class SolicitudesController {
               periodoFin: periodoFinStr,
               idPropuesta: propuesta?.id || undefined,
             },
-            `https://app.qeb.mx/propuestas?viewId=${propuesta?.id || ''}`
+            `${APP_URL}/propuestas?viewId=${propuesta?.id || ''}`
           ).catch(err => console.error('Error enviando correo:', err));
         }
       }
