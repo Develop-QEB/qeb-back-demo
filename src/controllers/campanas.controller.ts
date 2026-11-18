@@ -11399,7 +11399,7 @@ export class CampanasController {
       res.json(response);
     } catch (error) {
       console.error('Error en getOrdenMontajeINVIAN:', error);
-      const message = error instanceof Error ? error.message : 'Error al obtener orden de montaje INVIAN';
+      const message = error instanceof Error ? error.message : 'Error al obtener la orden de montaje de inventario';
       res.status(500).json({
         success: false,
         error: message,
