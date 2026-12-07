@@ -2,10 +2,14 @@ import { Router } from 'express';
 import { solicitudesController } from '../controllers/solicitudes.controller';
 import { authMiddleware } from '../middleware/auth.middleware';
 import { uploadGeneral } from '../middleware/upload.middleware';
+import { disponibilidadController } from '../controllers/disponibilidad.controller';
 
 const router = Router();
 
 router.use(authMiddleware);
+
+// Disponibles por circuito mientras se captura la cotización (switch de disponibilidad)
+router.post('/disponibilidad-preview', disponibilidadController.preview);
 
 // Evaluar autorización - requiere autenticación para identificar al usuario
 router.post('/evaluar-autorizacion', solicitudesController.evaluarAutorizacion.bind(solicitudesController));

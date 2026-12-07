@@ -24,7 +24,7 @@ import {
   PIEZAS_VALIDAS, DATOS_VALIDOS, PiezaDisponible, EstadoCircuito,
   getConfig, getConfigPorToken, nuevoToken, limpiarCsv, estadoCircuitos, getCarasPropuesta,
   reservasPropuesta, disponiblesCara, reservarPieza, recomendarSwitch, notificarPropuesta,
-  listarChat, emitirCambio, emitirChat, etiquetaCara, esCaraBonificada,
+  listarChat, emitirCambio, emitirChat, etiquetaCara, esCaraBonificada, caraEntraADisponibilidad,
 } from '../services/disponibilidad.service';
 
 const STATUS_CERRADOS = ['Aprobada', 'Pase a ventas', 'Rechazada', 'Cancelada'];
@@ -123,6 +123,45 @@ export const disponibilidadController = {
     }
   },
 
+
+  /**
+   * Disponibles por circuito ANTES de que exista la propuesta (captura de
+   * cotización / "Crear disponibilidad"). Usa los mismos filtros que la vista
+   * del cliente. Body: { caras: [{ key, formato, tipo, nivel_socioeconomico,
+   * estados, ciudad, inicio_periodo, fin_periodo, articulo, id? }] }.
+   * Devuelve [{ key, disponibles }]. `id` (cara ya guardada) se excluye para que
+   * lo que ya tiene vendido ese mismo circuito no le reste.
+   */
+  async preview(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const lista = Array.isArray(req.body?.caras) ? req.body.caras.slice(0, 200) : [];
+      const data = await Promise.all(lista.map(async (c: Record<string, unknown>) => {
+        const key = String(c.key ?? '');
+        const ini = c.inicio_periodo ? new Date(String(c.inicio_periodo)) : null;
+        const fin = c.fin_periodo ? new Date(String(c.fin_periodo)) : null;
+        if (!c.formato || !ini || !fin || Number.isNaN(ini.getTime()) || Number.isNaN(fin.getTime())) {
+          return { key, disponibles: null };
+        }
+        if (!caraEntraADisponibilidad({ articulo: (c.articulo as string) || null })) return { key, disponibles: null };
+        const cara = {
+          formato: String(c.formato),
+          tipo: (c.tipo as string) || null,
+          nivel_socioeconomico: (c.nivel_socioeconomico as string) || null,
+          estados: (c.estados as string) || null,
+          ciudad: (c.ciudad as string) || null,
+          inicio_periodo: ini,
+          fin_periodo: fin,
+        } as unknown as Parameters<typeof disponiblesCara>[0];
+        const id = Number(c.id);
+        const piezas = await disponiblesCara(cara, Number.isFinite(id) && id > 0 ? [id] : []);
+        return { key, disponibles: piezas.length };
+      }));
+      res.json({ success: true, data });
+    } catch (e) {
+      console.error('[disponibilidad.preview]', e);
+      err(res, 500, 'Error al calcular disponibilidad');
+    }
+  },
 
   async getPanel(req: AuthRequest, res: Response): Promise<void> {
     try {
