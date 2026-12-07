@@ -104,7 +104,7 @@ export const ETAPAS: Regla[] = [
     patrones: [...tipoEs('Propuesta'), ...tipoContiene('propuesta')],
   },
   {
-    value: 'solicitud', label: 'Solicitud', grupo: 'Flujo',
+    value: 'solicitud', label: 'Cotización', grupo: 'Flujo',
     patrones: [...tipoEs('Solicitud'), ...tipoContiene('solicitud')],
   },
 ];
@@ -212,7 +212,7 @@ export const MODULOS: Regla[] = [
     patrones: tipoEs('Propuesta', 'propuesta'),
   },
   {
-    value: 'solicitud', label: 'Solicitud', grupo: 'Flujo comercial',
+    value: 'solicitud', label: 'Cotización', grupo: 'Flujo comercial',
     patrones: [...tipoEs('Solicitud'), ...tipoEmpieza('autorizacion_solicitud')],
   },
   {

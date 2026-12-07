@@ -2208,6 +2208,27 @@ export class PropuestasController {
         return;
       }
 
+      // Switch de disponibilidad: si algo de lo que eligió el cliente ya lo vendió
+      // otra campaña, hay que sustituirlo en la propuesta antes del pase a ventas.
+      {
+        const disp = await prisma.propuesta_disponibilidad.findUnique({ where: { propuesta_id: propuestaId } });
+        if (disp?.activo) {
+          if (disp.estado !== 'seleccion_recibida') {
+            res.status(409).json({ success: false, error: 'La propuesta usa el switch de disponibilidad y el cliente aún no envía su selección.' });
+            return;
+          }
+          const { reservasPropuesta } = await import('../services/disponibilidad.service');
+          const ocupadas = (await reservasPropuesta(propuestaId)).filter(r => r.ocupado);
+          if (ocupadas.length > 0) {
+            res.status(409).json({
+              success: false,
+              error: `Sustituye lo ocupado para poder pasar a ventas: ${ocupadas.map(r => r.codigo_unico || r.reserva_id).join(', ')}.`,
+            });
+            return;
+          }
+        }
+      }
+
       // Bloqueo si existe CUALQUIER circuito rechazado o en correccion por DG/DCM.
       // Feedback 2026-08-13: mismo criterio que atender solicitud — los circuitos
       // en 'correccion' derivados del filtro DG/DCM tambien impiden avanzar.

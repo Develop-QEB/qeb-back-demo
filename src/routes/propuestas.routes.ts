@@ -2,10 +2,21 @@ import { Router } from 'express';
 import { propuestasController } from '../controllers/propuestas.controller';
 import { authMiddleware } from '../middleware/auth.middleware';
 import { uploadGeneral } from '../middleware/upload.middleware';
+import { disponibilidadController as disp } from '../controllers/disponibilidad.controller';
 
 const router = Router();
 
 router.use(authMiddleware);
+
+// Switch de disponibilidad (el cliente elige sobre la vista de compartir)
+router.get('/disponibilidad/activas', disp.activas);
+router.get('/:id/disponibilidad', disp.getPanel);
+router.put('/:id/disponibilidad', disp.updateConfig);
+router.post('/:id/disponibilidad/enviar', disp.enviar);
+router.get('/:id/disponibilidad/alternativas/:caraId', disp.alternativas);
+router.post('/:id/disponibilidad/sustituir', disp.sustituir);
+router.get('/:id/chat', disp.getChat);
+router.post('/:id/chat', disp.postChatAsesor);
 
 // GET routes - specific routes before generic /:id
 router.get('/', propuestasController.getAll.bind(propuestasController));

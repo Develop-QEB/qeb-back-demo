@@ -194,7 +194,7 @@ async function enviarCorreoTarea(
                     <td style="padding: 10px 14px; background-color: #f9fafb; border-radius: 8px;">
                       <p style="color: #9ca3af; margin: 0 0 4px 0; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px;">Referencia</p>
                       <p style="color: #374151; margin: 0; font-size: 13px; font-weight: 500;">${[
-                        datosAdicionales.idSolicitud ? `Solicitud #${datosAdicionales.idSolicitud}` : '',
+                        datosAdicionales.idSolicitud ? `Cotización #${datosAdicionales.idSolicitud}` : '',
                         datosAdicionales.idPropuesta ? `Propuesta #${datosAdicionales.idPropuesta}` : '',
                         datosAdicionales.idCampania ? `Campaña #${datosAdicionales.idCampania}` : '',
                       ].filter(Boolean).join('  ·  ')}</p>
@@ -868,7 +868,7 @@ export class SolicitudesController {
         },
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Error al obtener solicitudes';
+      const message = error instanceof Error ? error.message : 'Error al obtener cotizaciones';
       res.status(500).json({
         success: false,
         error: message,
@@ -890,7 +890,7 @@ export class SolicitudesController {
       if (!solicitud) {
         res.status(404).json({
           success: false,
-          error: 'Solicitud no encontrada',
+          error: 'Cotización no encontrada',
         });
         return;
       }
@@ -986,7 +986,7 @@ export class SolicitudesController {
       }));
     } catch (error) {
       console.error('Error in getById:', error);
-      const message = error instanceof Error ? error.message : 'Error al obtener solicitud';
+      const message = error instanceof Error ? error.message : 'Error al obtener cotización';
       res.status(500).json({
         success: false,
         error: message,
@@ -1013,7 +1013,7 @@ export class SolicitudesController {
       });
 
       if (!solicitudAnterior) {
-        res.status(404).json({ success: false, error: 'Solicitud no encontrada' });
+        res.status(404).json({ success: false, error: 'Cotización no encontrada' });
         return;
       }
 
@@ -1027,7 +1027,7 @@ export class SolicitudesController {
       if (statusAnterior === 'Atendida' && status !== 'Atendida') {
         res.status(400).json({
           success: false,
-          error: `No se puede cambiar el estatus de "Atendida" a "${status}". Atendida es estado final — la solicitud ya generó su propuesta. Si necesitas cancelar el flujo, rechaza la propuesta o campaña desde su detalle.`,
+          error: `No se puede cambiar el estatus de "Atendida" a "${status}". Atendida es estado final — la cotización ya generó su propuesta. Si necesitas cancelar el flujo, rechaza la propuesta o campaña desde su detalle.`,
         });
         return;
       }
@@ -1128,7 +1128,7 @@ export class SolicitudesController {
 
       // Crear notificaciones para los involucrados
       const nombreSolicitud = solicitud.razon_social || solicitud.marca_nombre || 'Sin nombre';
-      const tituloNotificacion = `Cambio de estado en solicitud #${solicitud.id}`;
+      const tituloNotificacion = `Cambio de estado en cotización #${solicitud.id}`;
       const descripcionNotificacion = `${userName} cambió el estado de "${statusAnterior}" a "${status}" - ${nombreSolicitud}`;
 
       // Obtener propuesta y campaña relacionadas
@@ -1265,7 +1265,7 @@ export class SolicitudesController {
       });
 
       if (!solicitud) {
-        res.status(404).json({ success: false, error: 'Solicitud no encontrada' });
+        res.status(404).json({ success: false, error: 'Cotización no encontrada' });
         return;
       }
 
@@ -1295,7 +1295,7 @@ export class SolicitudesController {
           if (totalPend > 0) partes.push(`${totalPend} pendiente(s)`);
           res.status(400).json({
             success: false,
-            error: `No se puede eliminar la solicitud: hay circuitos que impiden el cierre — ${partes.join(', ')}. Espera a que direccion resuelva los pendientes antes de continuar.`,
+            error: `No se puede eliminar la cotización: hay circuitos que impiden el cierre — ${partes.join(', ')}. Espera a que direccion resuelva los pendientes antes de continuar.`,
             autorizacion: {
               pendientesDg: auth.pendientesDg.length,
               pendientesDcm: auth.pendientesDcm.length,
@@ -1392,8 +1392,8 @@ export class SolicitudesController {
       for (const responsableId of involucrados) {
         await prisma.tareas.create({
           data: {
-            titulo: 'Solicitud eliminada',
-            descripcion: `La solicitud "${solicitud.descripcion || solicitud.id}" ha sido eliminada por ${userName}`,
+            titulo: 'Cotización eliminada',
+            descripcion: `La cotización "${solicitud.descripcion || solicitud.id}" ha sido eliminada por ${userName}`,
             tipo: 'Notificación',
             estatus: 'Pendiente',
             id_responsable: responsableId,
@@ -1419,7 +1419,7 @@ export class SolicitudesController {
 
       res.json({
         success: true,
-        message: 'Solicitud eliminada correctamente',
+        message: 'Cotización eliminada correctamente',
       });
 
       // Enviar correo
@@ -1432,8 +1432,8 @@ export class SolicitudesController {
         if (usuario.correo_electronico && await correoPermitido(usuario.id, 'notificacion', 'general')) {
           enviarCorreoNotificacion(
             solicitud.id,
-            'Solicitud eliminada',
-            `La solicitud "${solicitud.descripcion || solicitud.id}" ha sido eliminada por ${userName}`,
+            'Cotización eliminada',
+            `La cotización "${solicitud.descripcion || solicitud.id}" ha sido eliminada por ${userName}`,
             usuario.correo_electronico,
             usuario.nombre,
             {
@@ -1451,7 +1451,7 @@ export class SolicitudesController {
       });
       emitToDashboard(SOCKET_EVENTS.DASHBOARD_UPDATED, { tipo: 'solicitud', accion: 'eliminada' });
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Error al eliminar solicitud';
+      const message = error instanceof Error ? error.message : 'Error al eliminar cotización';
       res.status(500).json({
         success: false,
         error: message,
@@ -1916,7 +1916,7 @@ export class SolicitudesController {
         data: solicitudes,
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Error al exportar solicitudes';
+      const message = error instanceof Error ? error.message : 'Error al exportar cotizaciones';
       res.status(500).json({
         success: false,
         error: message,
@@ -2235,7 +2235,7 @@ export class SolicitudesController {
       if (!userRolReq || !ROLES_CREAR_SOLICITUD.has(userRolReq)) {
         res.status(403).json({
           success: false,
-          error: `Tu rol (${userRolReq || 'sin rol'}) no tiene permiso para crear solicitudes.`,
+          error: `Tu rol (${userRolReq || 'sin rol'}) no tiene permiso para crear cotizaciones.`,
         });
         return;
       }
@@ -2285,7 +2285,7 @@ export class SolicitudesController {
       if (!fecha_inicio || !fecha_fin) {
         res.status(400).json({
           success: false,
-          error: 'fecha_inicio y fecha_fin son obligatorios para crear la solicitud',
+          error: 'fecha_inicio y fecha_fin son obligatorios para crear la cotización',
         });
         return;
       }
@@ -2504,7 +2504,7 @@ export class SolicitudesController {
         await tx.tareas.create({
           data: {
             tipo: 'Seguimiento Solicitud',
-            titulo: 'Seguimiento Solicitud',
+            titulo: 'Seguimiento Cotización',
             descripcion: nombre_campania, 
             contenido: razon_social, 
             estatus: 'Pendiente',
@@ -2725,11 +2725,43 @@ export class SolicitudesController {
         }
       }
 
+      // "Crear disponibilidad" (botón de Propuestas): la cotización se crea con el
+      // mismo flujo, pero la propuesta nace atendida y con el switch de
+      // disponibilidad encendido. Si hay autorizaciones pendientes, se queda como
+      // cualquier cotización hasta que se autoricen (el switch ya queda listo).
+      const crearDisponibilidad = req.body?.crear_disponibilidad === true;
+      let disponibilidadInfo: { activa: boolean; atendida: boolean } | undefined;
+      if (crearDisponibilidad) {
+        try {
+          const { nuevoToken } = await import('../services/disponibilidad.service');
+          await prisma.propuesta_disponibilidad.upsert({
+            where: { propuesta_id: result.propuesta.id },
+            create: { propuesta_id: result.propuesta.id, token: nuevoToken(), activo: true, origen: 'directo', created_by: userId ?? null },
+            update: { activo: true, origen: 'directo' },
+          });
+          let atendida = false;
+          if (!autorizacionInfo.tienePendientes) {
+            await prisma.solicitud.update({ where: { id: result.solicitud.id }, data: { status: 'Atendida' } });
+            result.solicitud.status = 'Atendida';
+            atendida = true;
+          }
+          disponibilidadInfo = { activa: true, atendida };
+        } catch (err) {
+          console.error('[create] crear_disponibilidad falló (no-blocking):', err);
+        }
+      }
+
       // Build message with authorization info
-      let mensaje = 'Solicitud creada exitosamente';
+      let mensaje = crearDisponibilidad
+        ? (disponibilidadInfo?.atendida
+          ? `Disponibilidad creada: propuesta #${result.propuesta.id} con el switch de disponibilidad encendido.`
+          : `Disponibilidad creada (propuesta #${result.propuesta.id}). Pasará a Propuestas cuando se autoricen sus circuitos.`)
+        : 'Cotización creada exitosamente';
       if (autorizacionInfo.tienePendientes) {
         const totalPendientes = autorizacionInfo.pendientesDg.length + autorizacionInfo.pendientesDcm.length;
-        mensaje = `Solicitud creada. ${totalPendientes} circuito(s) requieren autorización.`;
+        mensaje = crearDisponibilidad
+          ? `Disponibilidad creada. ${totalPendientes} circuito(s) requieren autorización antes de pasar a Propuestas.`
+          : `Cotización creada. ${totalPendientes} circuito(s) requieren autorización.`;
       }
 
       // SIEMPRE enviar respuesta exitosa si la transacción commiteó
@@ -2738,6 +2770,7 @@ export class SolicitudesController {
         data: result,
         message: mensaje,
         autorizacion: autorizacionInfo,
+        disponibilidad: disponibilidadInfo,
       });
 
       // Asegurar que solicitud.presupuesto quede sincronizado con la suma real
@@ -2802,7 +2835,7 @@ export class SolicitudesController {
             enviarCorreoTarea(
               result.solicitud.id,
               nombre_campania,
-              `Dar seguimiento a solicitud: ${nombre_campania}`,
+              `Dar seguimiento a cotización: ${nombre_campania}`,
               new Date(fecha_fin),
               creadorConEmail.correo_electronico,
               userName,
@@ -2822,7 +2855,7 @@ export class SolicitudesController {
       }
     } catch (error) {
       console.error('Error creating solicitud:', error);
-      const message = error instanceof Error ? error.message : 'Error al crear solicitud';
+      const message = error instanceof Error ? error.message : 'Error al crear cotización';
       res.status(500).json({
         success: false,
         error: message,
@@ -2855,7 +2888,7 @@ export class SolicitudesController {
       });
 
       if (!solicitud) {
-        res.status(404).json({ success: false, error: 'Solicitud no encontrada' });
+        res.status(404).json({ success: false, error: 'Cotización no encontrada' });
         return;
       }
 
@@ -2883,7 +2916,7 @@ export class SolicitudesController {
 
       // Crear notificaciones para todos los involucrados (excepto el autor)
       const nombreSolicitud = solicitud.razon_social || solicitud.marca_nombre || 'Sin nombre';
-      const tituloNotificacion = `Nuevo comentario en solicitud #${solicitud.id} - ${nombreSolicitud}`;
+      const tituloNotificacion = `Nuevo comentario en cotización #${solicitud.id} - ${nombreSolicitud}`;
       const descripcionNotificacion = `${userName} comentó: ${comentario.substring(0, 100)}${comentario.length > 100 ? '...' : ''}`;
 
       // Recopilar todos los involucrados (sin duplicados, excluyendo al autor)
@@ -3041,12 +3074,12 @@ export class SolicitudesController {
       });
 
       if (!solicitud) {
-        res.status(404).json({ success: false, error: 'Solicitud no encontrada' });
+        res.status(404).json({ success: false, error: 'Cotización no encontrada' });
         return;
       }
 
       if (solicitud.status !== 'Aprobada') {
-        res.status(400).json({ success: false, error: 'Solo se pueden atender solicitudes aprobadas' });
+        res.status(400).json({ success: false, error: 'Solo se pueden atender cotizaciones aprobadas' });
         return;
       }
 
@@ -3060,7 +3093,7 @@ export class SolicitudesController {
           if (auth.pendientesDcm.length > 0) partes.push(`${auth.pendientesDcm.length} pendiente(s) de Dirección Comercial`);
           res.status(400).json({
             success: false,
-            error: `No se puede atender la solicitud mientras existan autorizaciones pendientes (${partes.join(' y ')}).`,
+            error: `No se puede atender la cotización mientras existan autorizaciones pendientes (${partes.join(' y ')}).`,
             autorizacion: { pendientesDg: auth.pendientesDg.length, pendientesDcm: auth.pendientesDcm.length },
           });
           return;
@@ -3331,7 +3364,7 @@ export class SolicitudesController {
             ref_id: solicitud.id,
             accion: 'Activación',
             fecha_hora: new Date(),
-            detalles: 'Se ha atendido la solicitud.',
+            detalles: 'Se ha atendido la cotización.',
           },
         });
 
@@ -3353,8 +3386,8 @@ export class SolicitudesController {
         for (const responsableId of involucrados) {
           await tx.tareas.create({
             data: {
-              titulo: 'Solicitud atendida',
-              descripcion: `La solicitud "${solicitud.descripcion || solicitud.id}" ha sido atendida por ${userName}`,
+              titulo: 'Cotización atendida',
+              descripcion: `La cotización "${solicitud.descripcion || solicitud.id}" ha sido atendida por ${userName}`,
               tipo: 'Notificación',
               estatus: 'Pendiente',
               id_responsable: responsableId,
@@ -3514,7 +3547,7 @@ export class SolicitudesController {
 
       res.json({
         success: true,
-        message: 'Solicitud atendida exitosamente',
+        message: 'Cotización atendida exitosamente',
       });
       // Enviar correo
       const usuariosNotificar = await prisma.usuario.findMany({
@@ -3526,8 +3559,8 @@ export class SolicitudesController {
         if (usuario.correo_electronico && await correoPermitido(usuario.id, 'notificacion', 'cambio_estatus')) {
           enviarCorreoNotificacion(
             solicitud.id,
-            'Solicitud atendida',
-            `La solicitud "${solicitud.descripcion || solicitud.id}" ha sido atendida por ${userName}`,
+            'Cotización atendida',
+            `La cotización "${solicitud.descripcion || solicitud.id}" ha sido atendida por ${userName}`,
             usuario.correo_electronico,
             usuario.nombre,
             {
@@ -3539,7 +3572,7 @@ export class SolicitudesController {
       }
     } catch (error) {
       console.error('Error atendiendo solicitud:', error);
-      const message = error instanceof Error ? error.message : 'Error al atender solicitud';
+      const message = error instanceof Error ? error.message : 'Error al atender cotización';
       res.status(500).json({ success: false, error: message });
     }
   }
@@ -3589,7 +3622,7 @@ export class SolicitudesController {
       if (!fecha_inicio || !fecha_fin) {
         res.status(400).json({
           success: false,
-          error: 'fecha_inicio y fecha_fin son obligatorios para actualizar la solicitud',
+          error: 'fecha_inicio y fecha_fin son obligatorios para actualizar la cotización',
         });
         return;
       }
@@ -3621,7 +3654,7 @@ export class SolicitudesController {
       });
 
       if (!solicitud) {
-        res.status(404).json({ success: false, error: 'Solicitud no encontrada' });
+        res.status(404).json({ success: false, error: 'Cotización no encontrada' });
         return;
       }
 
@@ -3688,7 +3721,7 @@ export class SolicitudesController {
         if (hayPendientes && caras.length > carasActuales.length) {
           res.status(409).json({
             success: false,
-            error: 'No se puede agregar un circuito: la solicitud tiene circuito(s) pendientes de autorización de dirección (DG/DCM). Espera la aprobación o rechazo antes de agregar nuevos.',
+            error: 'No se puede agregar un circuito: la cotización tiene circuito(s) pendientes de autorización de dirección (DG/DCM). Espera la aprobación o rechazo antes de agregar nuevos.',
           });
           return;
         }
@@ -3889,7 +3922,7 @@ export class SolicitudesController {
               data: {
                 tipo: 'Propuesta',
                 ref_id: propuesta.id,
-                accion: `Eliminación de ${carasDeleted.length} circuito(s) en edición de solicitud`,
+                accion: `Eliminación de ${carasDeleted.length} circuito(s) en edición de cotización`,
                 fecha_hora: new Date(),
                 detalles: JSON.stringify({
                   usuario: userName,
@@ -4151,7 +4184,7 @@ export class SolicitudesController {
 
         // Crear notificaciones para usuarios involucrados
         const nombreSolicitud = razon_social || marca_nombre || solicitud.razon_social || 'Sin nombre';
-        const tituloNotificacion = `Solicitud #${solicitud.id} editada - ${nombreSolicitud}`;
+        const tituloNotificacion = `Cotización #${solicitud.id} editada - ${nombreSolicitud}`;
         const descripcionNotificacion = `${userName} modificó: ${cambiosStr}`;
 
         // Recopilar involucrados (sin duplicados, excluyendo al autor)
@@ -4277,7 +4310,7 @@ export class SolicitudesController {
         if (usuario.correo_electronico && await correoPermitido(usuario.id, 'notificacion', 'general')) {
           enviarCorreoNotificacion(
             solicitud.id,
-            `Solicitud #${solicitud.id} editada`,
+            `Cotización #${solicitud.id} editada`,
             `${userName} modificó: ${cambiosResumen}`,
             usuario.correo_electronico,
             usuario.nombre,
@@ -4309,10 +4342,10 @@ export class SolicitudesController {
       }
 
       // Build message with authorization info
-      let mensaje = 'Solicitud actualizada exitosamente';
+      let mensaje = 'Cotización actualizada exitosamente';
       if (autorizacion.tienePendientes) {
         const totalPendientes = autorizacion.pendientesDg.length + autorizacion.pendientesDcm.length;
-        mensaje = `Solicitud actualizada. ${totalPendientes} circuito(s) requieren autorización.`;
+        mensaje = `Cotización actualizada. ${totalPendientes} circuito(s) requieren autorización.`;
       }
 
       // Notificar a Tráfico sobre el ajuste de caras si hay propuesta
@@ -4339,8 +4372,8 @@ export class SolicitudesController {
               await prisma.tareas.create({
                 data: {
                   tipo: 'Ajuste de Caras',
-                  titulo: `Solicitud #${solicitud.id} - Ajuste de caras`,
-                  descripcion: `${userName} modificó las caras de la solicitud. Total de caras: ${caras.length}`,
+                  titulo: `Cotización #${solicitud.id} - Ajuste de caras`,
+                  descripcion: `${userName} modificó las caras de la cotización. Total de caras: ${caras.length}`,
                   estatus: 'Pendiente',
                   id_responsable: usuarioTrafico.id,
                   responsable: usuarioTrafico.nombre,
@@ -4389,7 +4422,7 @@ export class SolicitudesController {
       emitToDashboard(SOCKET_EVENTS.DASHBOARD_UPDATED, { tipo: 'solicitud', accion: 'actualizada' });
     } catch (error) {
       console.error('Error updating solicitud:', error);
-      const message = error instanceof Error ? error.message : 'Error al actualizar solicitud';
+      const message = error instanceof Error ? error.message : 'Error al actualizar cotización';
       res.status(500).json({ success: false, error: message });
     }
   }
@@ -4484,7 +4517,7 @@ export class SolicitudesController {
         select: { id: true, notas: true, fecha: true, nombre_usuario: true, usuario_id: true, asesor: true },
       });
       if (!solicitud) {
-        res.status(404).json({ success: false, error: 'Solicitud no encontrada' });
+        res.status(404).json({ success: false, error: 'Cotización no encontrada' });
         return;
       }
 
@@ -4575,7 +4608,7 @@ export class SolicitudesController {
         select: { id: true },
       });
       if (!solicitud) {
-        res.status(404).json({ success: false, error: 'Solicitud no encontrada' });
+        res.status(404).json({ success: false, error: 'Cotización no encontrada' });
         return;
       }
 

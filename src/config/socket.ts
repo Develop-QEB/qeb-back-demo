@@ -66,6 +66,15 @@ export function initializeSocket(httpServer: HttpServer): SocketServer {
       console.log(`[Socket] ${socket.id} se unió a propuesta-${propuestaId}`);
     });
 
+    // Vista pública del cliente (switch de disponibilidad): room por TOKEN, no por
+    // id, para que el cliente no reciba eventos internos de la propuesta.
+    socket.on('join-disponibilidad', (token: string) => {
+      if (typeof token === 'string' && /^[a-f0-9]{16,64}$/i.test(token)) socket.join(`disp-${token}`);
+    });
+    socket.on('leave-disponibilidad', (token: string) => {
+      if (typeof token === 'string') socket.leave(`disp-${token}`);
+    });
+
     // Salir del room de propuesta
     socket.on('leave-propuesta', (propuestaId: number) => {
       socket.leave(`propuesta-${propuestaId}`);
@@ -235,6 +244,10 @@ export function getIO(): SocketServer {
 
 // Eventos que se pueden emitir
 export const SOCKET_EVENTS = {
+  // Switch de disponibilidad (vista del cliente + panel de la propuesta)
+  DISPONIBILIDAD_ACTUALIZADA: 'disponibilidad:actualizada',
+  PROPUESTA_CHAT_NUEVO: 'propuesta:chat:nuevo',
+
   // Tareas
   TAREA_CREADA: 'tarea:creada',
   TAREA_ACTUALIZADA: 'tarea:actualizada',
@@ -396,6 +409,11 @@ export function emitTareaCreadaPopup(tarea: {
     tarea_id: tarea.id,
     destinatarios: Array.from(destinatarios),
   });
+}
+
+// Helper para emitir a la vista pública de disponibilidad (room por token)
+export function emitToDisponibilidad(token: string, event: string, data: unknown): void {
+  if (io) io.to(`disp-${token}`).emit(event, data);
 }
 
 // Helper para emitir a una propuesta específica

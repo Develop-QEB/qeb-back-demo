@@ -1142,3 +1142,67 @@ model capa_mapa {
   @@index([solicitud_caras_id, deleted_at], map: "idx_capa_sc")
   @@index([idquote, deleted_at], map: "idx_capa_idquote")
 }
+
+// ─── Switch de disponibilidad (flujo comercial con disponibilidad) ─────────────
+// Todo aditivo. Una propuesta con `activo=true` deja de reservarse a mano: la
+// vista de compartir muestra TODO lo disponible de cada circuito y el cliente
+// elige desde su enlace público (/cliente/disponibilidad/:token). Al enviar su
+// selección se crean las reservas en la propuesta como cualquier otra reserva.
+model propuesta_disponibilidad {
+  id           Int       @id @default(autoincrement())
+  propuesta_id Int       @unique
+  activo       Boolean   @default(false)
+  // Token del enlace público del cliente (no se usa el id secuencial).
+  token        String    @unique @db.VarChar(64)
+  // Piezas del enlace (csv): mapa,fichas,lista
+  piezas       String    @default("mapa,fichas") @db.VarChar(100)
+  // Datos visibles (csv): ubicacion,tarifa,flujo_nse,coordenadas
+  datos        String    @default("ubicacion,tarifa") @db.VarChar(200)
+  // borrador → enviada (vista compartida) → seleccion_recibida
+  estado       String    @default("borrador") @db.VarChar(30)
+  // cotizacion = la propuesta vino de una cotización; directo = "Crear disponibilidad"
+  origen       String    @default("cotizacion") @db.VarChar(20)
+  enviada_at   DateTime? @db.DateTime(0)
+  seleccion_at DateTime? @db.DateTime(0)
+  created_by   Int?
+  created_at   DateTime  @default(now()) @db.DateTime(0)
+  updated_at   DateTime  @default(now()) @updatedAt @db.DateTime(0)
+}
+
+// Selección en curso del cliente (antes de "Enviar selección"). inventario_id =
+// inventarios.id (la pieza), NO espacio_inventario.
+model propuesta_disponibilidad_sel {
+  id                Int      @id @default(autoincrement())
+  propuesta_id      Int
+  solicitudCaras_id Int
+  inventario_id     Int
+  created_at        DateTime @default(now()) @db.DateTime(0)
+
+  @@unique([propuesta_id, solicitudCaras_id, inventario_id], map: "uq_disp_sel")
+  @@index([propuesta_id], map: "idx_disp_sel_prop")
+}
+
+// Cantidad por circuito que el cliente ajustó en su vista (parte de la que puso el usuario).
+model propuesta_disponibilidad_cant {
+  id                Int      @id @default(autoincrement())
+  propuesta_id      Int
+  solicitudCaras_id Int
+  cantidad_original Int
+  cantidad_cliente  Int
+  updated_at        DateTime @default(now()) @updatedAt @db.DateTime(0)
+
+  @@unique([propuesta_id, solicitudCaras_id], map: "uq_disp_cant")
+}
+
+// Chat cliente ↔ asesor dentro de la vista de compartir (queda junto a la propuesta).
+model propuesta_chat {
+  id           Int      @id @default(autoincrement())
+  propuesta_id Int
+  autor        String   @db.VarChar(20) // 'cliente' | 'asesor'
+  usuario_id   Int?
+  nombre       String?  @db.VarChar(255)
+  mensaje      String   @db.Text
+  created_at   DateTime @default(now()) @db.DateTime(0)
+
+  @@index([propuesta_id], map: "idx_prop_chat")
+}
