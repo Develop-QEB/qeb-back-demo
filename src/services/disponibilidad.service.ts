@@ -306,6 +306,75 @@ export async function reservasPropuesta(propuestaId: number): Promise<ReservaPan
   return out;
 }
 
+// ─── Ajustes después de la selección (reabrir al cliente) ────────────────────
+
+/** Folio que se ve en el listado de propuestas (id de campaña si ya existe). */
+export async function folioPropuesta(propuestaId: number): Promise<number> {
+  const cot = await prisma.cotizacion.findFirst({ where: { id_propuesta: propuestaId }, select: { id: true } });
+  if (!cot) return propuestaId;
+  const cm = await prisma.campania.findFirst({ where: { cotizacion_id: cot.id }, select: { id: true } });
+  return cm?.id ?? propuestaId;
+}
+
+/**
+ * Regresa la vista del cliente a "elegir" sin perder lo ya reservado: la
+ * selección se reconstruye con las reservas actuales de la propuesta, así el
+ * cliente ve lo que ya tiene marcado y solo completa (o cambia) lo que falta.
+ */
+export async function reabrirSeleccion(propuestaId: number): Promise<void> {
+  const reservas = await reservasPropuesta(propuestaId);
+  const vistos = new Set<string>();
+  const sel: { propuesta_id: number; solicitudCaras_id: number; inventario_id: number }[] = [];
+  for (const r of reservas) {
+    if (r.inventario_id == null) continue;
+    const k = `${r.solicitudCaras_id}:${r.inventario_id}`;
+    if (vistos.has(k)) continue;
+    vistos.add(k);
+    sel.push({ propuesta_id: propuestaId, solicitudCaras_id: r.solicitudCaras_id, inventario_id: r.inventario_id });
+  }
+  await prisma.$transaction([
+    prisma.propuesta_disponibilidad_sel.deleteMany({ where: { propuesta_id: propuestaId } }),
+    // La cantidad que eligió el cliente ya quedó en el circuito; desde aquí manda el circuito.
+    prisma.propuesta_disponibilidad_cant.deleteMany({ where: { propuesta_id: propuestaId } }),
+    ...(sel.length ? [prisma.propuesta_disponibilidad_sel.createMany({ data: sel, skipDuplicates: true })] : []),
+    prisma.propuesta_disponibilidad.update({ where: { propuesta_id: propuestaId }, data: { estado: 'enviada' } }),
+  ]);
+}
+
+/**
+ * Si la selección ya llegó pero a la propuesta le faltan espacios (se quitaron
+ * reservas o se agregó un circuito), la vista vuelve a abrirse al cliente.
+ * Devuelve true si la reabrió.
+ */
+export async function sincronizarAjustes(propuestaId: number): Promise<boolean> {
+  const config = await getConfig(propuestaId);
+  if (!config?.activo || config.estado !== 'seleccion_recibida') return false;
+  const caras = await getCarasPropuesta(propuestaId);
+  if (!caras.length) return false;
+  const conteo = await prisma.reservas.groupBy({
+    by: ['solicitudCaras_id'],
+    where: { deleted_at: null, solicitudCaras_id: { in: caras.map((c) => c.id) } },
+    _count: { _all: true },
+  });
+  const cortas = caras.filter((c) => (conteo.find((x) => x.solicitudCaras_id === c.id)?._count._all ?? 0) < cantidadBaseCara(c));
+  if (!cortas.length) return false;
+  // Solo se reabre si el cliente de verdad puede completar algo: si el circuito
+  // ya tiene todo lo que hay disponible, no tiene caso (evita un ciclo de reabrir).
+  const reservas = await reservasPropuesta(propuestaId);
+  const carasIds = caras.map((c) => c.id);
+  let puedeCompletar = false;
+  for (const c of cortas) {
+    const deOtros = new Set(reservas.filter((r) => r.solicitudCaras_id !== c.id).map((r) => r.inventario_id));
+    const alcanzable = (await disponiblesCara(c, carasIds)).filter((p) => !deOtros.has(p.id)).length;
+    const tiene = reservas.filter((r) => r.solicitudCaras_id === c.id).length;
+    if (tiene < Math.min(cantidadBaseCara(c), alcanzable)) { puedeCompletar = true; break; }
+  }
+  if (!puedeCompletar) return false;
+  await reabrirSeleccion(propuestaId);
+  emitirCambio(propuestaId, config.token, 'ajuste');
+  return true;
+}
+
 // ─── Crear reservas desde la selección del cliente ───────────────────────────
 
 /** Reserva una pieza (inventarios.id) para un circuito usando su primer espacio libre. */

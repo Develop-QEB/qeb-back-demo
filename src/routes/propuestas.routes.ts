@@ -15,6 +15,7 @@ router.put('/:id/disponibilidad', disp.updateConfig);
 router.post('/:id/disponibilidad/enviar', disp.enviar);
 router.get('/:id/disponibilidad/alternativas/:caraId', disp.alternativas);
 router.post('/:id/disponibilidad/sustituir', disp.sustituir);
+router.post('/:id/disponibilidad/reabrir', disp.reabrir);
 router.get('/:id/chat', disp.getChat);
 router.post('/:id/chat', disp.postChatAsesor);
 
