@@ -1,4 +1,4 @@
-import { apiGet } from './api';
+import { apiGet, ApiError } from './api';
 import type { UsuarioMcp } from './auth';
 import { hasFullVisibility } from '../utils/permissions';
 import { AUTORIZACIONES_DIRECCION_HABILITADAS, PERIODOS_LIBRES } from '../config/demo';
@@ -1838,7 +1838,13 @@ const ocupacionCara: HerramientaMcp = {
     const id = entero(args.id, 'id', 1, 2_000_000_000);
     if (id === undefined) throw new ErrorDeUso('Falta el id de la cara.');
     const periodo = await rangoCatorcenas(usuario, args, false);
-    const r = await apiGet<{ data: { inventario?: Fila; historial?: Fila[] } }>(usuario, `/inventarios/${id}/historial`);
+    const r = await apiGet<{ data: { inventario?: Fila; historial?: Fila[] } }>(usuario, `/inventarios/${id}/historial`).catch(e => {
+      // El id es el número interno de la cara, no su código ("11072A"): el modelo suele confundirlos.
+      if (e instanceof ApiError && e.status === 404) {
+        throw new ErrorDeUso(`No existe una cara con id ${id}. El id es el número interno, no el código de la cara: búscala primero con buscar_inventario (por código o ubicación) y usa el id que devuelve.`);
+      }
+      throw e;
+    });
     const inv = r.data?.inventario;
     if (!inv) throw new ErrorDeUso(`No existe la cara ${id}.`);
     const desde = periodo?.desde ?? hoyCdmx();

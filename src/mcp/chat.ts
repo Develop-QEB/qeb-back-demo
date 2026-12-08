@@ -2,7 +2,7 @@ import type Anthropic from '@anthropic-ai/sdk';
 import { herramientas } from './tools';
 import { herramientasSolicitud, type AccionChat, type ContextoChat } from './solicitud';
 import type { UsuarioMcp } from './auth';
-import { QEBOOH_PRELLENADO_SOLICITUD, NOTA_ASISTENTE_DEMO } from '../config/demo';
+import { QEBOOH_PRELLENADO_SOLICITUD, NOTA_ASISTENTE_DEMO, PERIODOS_LIBRES } from '../config/demo';
 
 export type { AccionChat } from './solicitud';
 
@@ -109,7 +109,7 @@ export async function ejecutarHerramienta(
 }
 
 /** Instrucciones que se agregan al prompt de QEBooh cuando tiene herramientas. */
-export const SECCION_CONSULTAS = `
+const SECCION_BASE = `
 
 === CONSULTAS DE DATOS EN VIVO ===
 
@@ -181,7 +181,39 @@ AGREGAR CIRCUITOS CON EL USUARIO (solo con el formulario abierto):
 - Usa catorcenas que esten dentro del periodo de la campaña que aparece en el estado del formulario.
 - Circuitos digitales (codigo con DIG y numero de circuito): las caras son fijas al tamaño del circuito; no prometas otra cantidad.
 - Cortesias (CT-): no llevan caras de renta ni tarifa.
-- Periodos mensuales y aeropuerto: no se pueden llenar desde el chat; que lo capture en el formulario.${NOTA_ASISTENTE_DEMO ? `
+- Periodos mensuales y aeropuerto: no se pueden llenar desde el chat; que lo capture en el formulario.`;
 
-EN ESTE AMBIENTE (manda sobre cualquier regla anterior que lo contradiga):
-${NOTA_ASISTENTE_DEMO}` : ''}`;
+/**
+ * Demo: quita del prompt lo que este ambiente no tiene, para que el modelo no lo ofrezca.
+ *  - Sin prellenado de solicitudes: fuera las secciones de armar solicitud y de ayuda en el
+ *    formulario, y las reglas que hablan de sus herramientas y botones.
+ *  - Sin catorcenas: fuera las reglas que mandan a usar herramientas de catorcenas.
+ * Al final se agrega la nota del ambiente (config/demo.ts).
+ */
+function adaptarAlAmbiente(base: string): string {
+  let s = base;
+  const quitar: string[] = [];
+  if (!QEBOOH_PRELLENADO_SOLICITUD) {
+    const corte = s.indexOf('=== ARMAR UNA SOLICITUD NUEVA CON EL USUARIO ===');
+    if (corte > 0) s = s.slice(0, corte).trimEnd();
+    s = s.replace(' La unica excepcion es preparar una solicitud prellenada (ver abajo), que el usuario termina y crea el mismo.', '');
+    s = s.replace('(buscar_cliente, llenar_circuito, etc.)', '(buscar_campanas, detalle_propuesta, etc.)').replace(', "lleno el circuito")', ')');
+    quitar.push(
+      '- Solo di que aparece un boton',
+      '- NSE: los valores validos son los que devuelve opciones_inventario',
+      '- Cuando el usuario confirme',
+      '- En buscar_articulo usa palabras',
+      '- Al aconsejar un circuito',
+    );
+  }
+  if (PERIODOS_LIBRES) {
+    quitar.push('- Si dice "esta catorcena"', '- Analisis y planeacion');
+    s = s.replace('en una plaza y catorcena, usa disponibilidad_inventario', 'en una plaza y un periodo de fechas, usa disponibilidad_inventario');
+  }
+  if (quitar.length) s = s.split('\n').filter(l => !quitar.some(q => l.startsWith(q))).join('\n');
+  return NOTA_ASISTENTE_DEMO
+    ? `${s}\n\nEN ESTE AMBIENTE (manda sobre cualquier otra regla, tambien de tu base de conocimiento):\n${NOTA_ASISTENTE_DEMO}`
+    : s;
+}
+
+export const SECCION_CONSULTAS = adaptarAlAmbiente(SECCION_BASE);
