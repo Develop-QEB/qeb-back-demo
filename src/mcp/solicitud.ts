@@ -2,6 +2,7 @@ import { apiGet, apiPost } from './api';
 import type { UsuarioMcp } from './auth';
 import { ErrorDeUso, dia, entero, hoyCdmx, normalizar, numero, sumarDias, tablaCatorcenas, texto } from './tools';
 import { ROLES_CREAR_SOLICITUD } from '../utils/permissions';
+import { PERIODOS_LIBRES } from '../config/demo';
 
 /**
  * Herramientas SOLO de QEBooh (no se exponen en el conector externo /mcp) para
@@ -26,9 +27,13 @@ export interface PrefillSolicitud {
   descripcion: string;
   notas: string;
   yearInicio: number;
-  catorcenaInicio: number;
   yearFin: number;
-  catorcenaFin: number;
+  /** Con catorcenas. */
+  catorcenaInicio?: number;
+  catorcenaFin?: number;
+  /** Demo (PERIODOS_LIBRES): el periodo de la campaña es un rango de meses (1-12). */
+  mesInicio?: number;
+  mesFin?: number;
 }
 
 /**
@@ -49,6 +54,13 @@ export interface OrdenCircuito {
   /** El usuario pidió "todos" los NSE: el formulario selecciona todos los que existan en la plaza. */
   nseTodos?: boolean;
   tarifaPublica?: number;
+  /** Demo (artículo manual): plaza, formato y tipo no salen del artículo, se mandan aparte. */
+  plaza?: string;
+  formato?: string;
+  tipo?: 'Tradicional' | 'Digital';
+  /** Demo (PERIODOS_LIBRES): fechas del circuito, AAAA-MM-DD. */
+  fechaInicio?: string;
+  fechaFin?: string;
   /** Para el texto del botón. */
   descripcion?: string;
 }
@@ -640,6 +652,274 @@ const llenarCircuito: HerramientaChat = {
   },
 };
 
-export const herramientasSolicitud: HerramientaChat[] = [
-  buscarCliente, usuariosAsignables, buscarArticulo, evaluarCircuito, prepararSolicitud, opcionesInventario, llenarCircuito,
-];
+// ---------------------------------------------------------------------------
+// Demo (PERIODOS_LIBRES): cotizaciones por fechas y artículo capturado a mano
+// ---------------------------------------------------------------------------
+// En el demo la "solicitud" se llama Cotización en pantalla, no hay catorcenas (el
+// periodo de la campaña es un rango de meses y cada circuito lleva fechas libres),
+// no hay catálogo de artículos (se captura operación + clave) ni autorizaciones.
+
+const fechaValida = (v: unknown, nombre: string): string | undefined => {
+  if (v === undefined || v === null || v === '') return undefined;
+  const s = String(v).trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || isNaN(Date.parse(s))) throw new ErrorDeUso(`${nombre} debe ser una fecha AAAA-MM-DD.`);
+  return s;
+};
+
+const MESES_TXT = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+
+const prepararCotizacion: HerramientaChat = {
+  name: 'preparar_solicitud',
+  description:
+    'Prepara una cotización nueva PRELLENADA con cliente, asignados, campaña y periodo. NO la crea: valida los datos y hace aparecer ' +
+    'bajo tu respuesta el botón "Abrir cotización prellenada", que abre el formulario en el paso de circuitos. Ahí el usuario agrega ' +
+    'los circuitos y la crea. Llámala solo cuando tengas TODOS los datos confirmados por el usuario: cliente_id (de buscar_cliente), ' +
+    'nombre de campaña, fecha de inicio y de fin, Descripción Tráfico y Notas Dirección. El periodo de la campaña se maneja por meses ' +
+    'completos: se toman los meses que tocan las fechas dadas; las fechas exactas van en cada circuito.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      cliente_id: { type: 'integer', minimum: 1, description: 'cliente_id elegido de buscar_cliente.' },
+      nombre_campania: { type: 'string', description: 'Nombre de la campaña.' },
+      fecha_inicio: { type: 'string', description: 'Inicio de la campaña, AAAA-MM-DD.' },
+      fecha_fin: { type: 'string', description: 'Fin de la campaña, AAAA-MM-DD. Si se omite, el mismo mes de inicio.' },
+      descripcion: { type: 'string', description: 'Campo "Descripción Tráfico" (obligatorio): indicaciones para Tráfico.' },
+      notas: { type: 'string', description: 'Campo "Notas Dirección" (obligatorio): contexto de la campaña.' },
+      asignados_ids: {
+        type: 'array',
+        items: { type: 'integer' },
+        description: 'Opcional: ids de usuarios_asignables a agregar. El usuario actual se asigna siempre.',
+      },
+    },
+    required: ['cliente_id', 'nombre_campania', 'fecha_inicio', 'descripcion', 'notas'],
+    additionalProperties: false,
+  },
+  async ejecutar(args, ctx) {
+    const { usuario } = ctx;
+    exigirPermisoCrear(usuario);
+
+    const nombre = String(args.nombre_campania || '').trim();
+    const descripcion = String(args.descripcion || '').trim();
+    const notas = String(args.notas || '').trim();
+    if (!nombre) throw new ErrorDeUso('Falta el nombre de la campaña.');
+    if (nombre.length > 200) throw new ErrorDeUso('El nombre de la campaña es demasiado largo (máximo 200 caracteres).');
+    if (!descripcion) throw new ErrorDeUso('Falta la Descripción Tráfico; es obligatoria en el formulario.');
+    if (!notas) throw new ErrorDeUso('Faltan las Notas Dirección; son obligatorias en el formulario.');
+    if (descripcion.length > 2000 || notas.length > 2000) throw new ErrorDeUso('Descripción y notas deben tener máximo 2000 caracteres.');
+
+    const ini = fechaValida(args.fecha_inicio, 'fecha_inicio');
+    if (!ini) throw new ErrorDeUso('Falta la fecha de inicio de la campaña (AAAA-MM-DD).');
+    const fin = fechaValida(args.fecha_fin, 'fecha_fin') ?? ini;
+    if (fin < ini) throw new ErrorDeUso('La fecha de fin no puede ser anterior a la de inicio.');
+    const yearInicio = Number(ini.slice(0, 4));
+    const mesInicio = Number(ini.slice(5, 7));
+    const yearFin = Number(fin.slice(0, 4));
+    const mesFin = Number(fin.slice(5, 7));
+    if (yearInicio < 2020 || yearFin > 2100) throw new ErrorDeUso('Revisa el año de las fechas.');
+    if ((yearFin - yearInicio) * 12 + (mesFin - mesInicio) > 35) throw new ErrorDeUso('El periodo es demasiado largo (máximo 36 meses).');
+    const hoy = hoyCdmx();
+
+    let cliente: Fila;
+    try {
+      cliente = (await apiGet<{ data: Fila }>(usuario, `/clientes/${entero(args.cliente_id, 'cliente_id', 1, 2_000_000_000)}`)).data;
+    } catch {
+      throw new ErrorDeUso('No existe ese cliente_id. Búscalo de nuevo con buscar_cliente.');
+    }
+    if (!cliente?.id) throw new ErrorDeUso('No existe ese cliente_id. Búscalo de nuevo con buscar_cliente.');
+
+    // Asignados: el usuario actual siempre, como hace el formulario.
+    const equipo = await asignables(usuario);
+    const yo = equipo.find(u => Number(u.id) === usuario.id);
+    const asignados = [{ id: usuario.id, nombre: usuario.nombre, area: String(yo?.area || ''), puesto: String(yo?.puesto || '') }];
+    const pedidos = Array.isArray(args.asignados_ids) ? [...new Set(args.asignados_ids.map(Number))] : [];
+    const desconocidos: number[] = [];
+    for (const id of pedidos) {
+      if (id === usuario.id) continue;
+      const u = equipo.find(x => Number(x.id) === id);
+      if (!u) desconocidos.push(id);
+      else asignados.push({ id: u.id, nombre: String(u.nombre), area: String(u.area || ''), puesto: String(u.puesto || '') });
+    }
+    if (desconocidos.length) {
+      throw new ErrorDeUso(`No puedes asignar a los usuarios ${desconocidos.join(', ')}: no están en tu equipo. Usa usuarios_asignables.`);
+    }
+
+    const datos: PrefillSolicitud = { cliente, asignados, nombreCampania: nombre, descripcion, notas, yearInicio, yearFin, mesInicio, mesFin };
+    ponerAccion(ctx, { tipo: 'prefill_solicitud', datos });
+
+    const mesTxt = (m: number, a: number) => `${MESES_TXT[m - 1]} ${a}`;
+    return {
+      listo: true,
+      instruccion:
+        'Dile al usuario que dé clic en el botón "Abrir cotización prellenada" que aparece debajo de tu respuesta. El formulario se abre en ' +
+        'el paso de circuitos; ahí debe agregar al menos un circuito y luego crear la cotización. Ofrécele ayuda con los circuitos.',
+      resumen: {
+        cliente: resumenCliente(cliente),
+        campania: nombre,
+        periodo_campania: yearInicio === yearFin && mesInicio === mesFin ? mesTxt(mesInicio, yearInicio) : `${mesTxt(mesInicio, yearInicio)} a ${mesTxt(mesFin, yearFin)}`,
+        fechas_pedidas: `${ini} a ${fin}`,
+        asignados: asignados.map(a => a.nombre),
+      },
+      advertencia: fin < hoy
+        ? 'Ese periodo ya terminó. Confírmalo con el usuario antes de que la cree.'
+        : ini <= hoy
+          ? 'Ese periodo ya empezó; el inventario puede estar comprometido.'
+          : undefined,
+    };
+  },
+};
+
+/** Misma normalización que el formulario del demo (front: lib/articuloManual.ts). */
+function claveArticulo(textoLibre: string): string {
+  return String(textoLibre || '')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40)
+    .replace(/-+$/g, '');
+}
+
+const OPERACIONES: Record<string, string> = { RT: 'renta', CT: 'cortesía', IN: 'intercambio', IM: 'impresión', ES: 'ejecución especial' };
+
+const llenarCircuitoDemo: HerramientaChat = {
+  name: 'llenar_circuito',
+  description:
+    'Llena el circuito en captura del formulario de cotización ABIERTO. Hace aparecer bajo tu respuesta un botón; al darle clic, el ' +
+    'formulario pone el artículo, la plaza, el formato, el tipo, los NSE, las fechas, las caras, la bonificación y la tarifa. El usuario ' +
+    'revisa y da "Agregar". Aquí el artículo NO sale de un catálogo: se arma con la operación (RT renta, CT cortesía, IN intercambio, ' +
+    'IM impresión, ES ejecución especial) y una clave libre que lo describa, p. ej. "PARABUS-GDL". Plaza, formato, tipo y NSE deben ' +
+    'existir en el inventario: consúltalos antes con opciones_inventario. Las fechas van dentro del periodo de la campaña.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      operacion: { type: 'string', enum: ['RT', 'CT', 'IN', 'IM', 'ES'], description: 'Operación del artículo. Por defecto RT (renta).' },
+      clave: { type: 'string', description: 'Clave del artículo, texto corto que lo describa, p. ej. "PARABUS-GDL" o "ESPECTACULAR-NORTE".' },
+      plaza: { type: 'string', description: 'Plaza como la da opciones_inventario, p. ej. "GUADALAJARA".' },
+      formato: { type: 'string', description: 'Formato como lo da opciones_inventario, p. ej. "PARABÚS".' },
+      tipo: { type: 'string', enum: ['Tradicional', 'Digital'] },
+      nse: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'NSE exactamente como los da opciones_inventario. Si el usuario dice "todos", manda ["todos"].',
+      },
+      fecha_inicio: { type: 'string', description: 'Inicio del circuito, AAAA-MM-DD.' },
+      fecha_fin: { type: 'string', description: 'Fin del circuito, AAAA-MM-DD.' },
+      caras: { type: 'integer', minimum: 0, description: 'Caras de renta.' },
+      bonificacion: { type: 'integer', minimum: 0, description: 'Caras bonificadas (no más que las de renta).' },
+      tarifa_publica: { type: 'number', minimum: 0, description: 'Tarifa por cara.' },
+    },
+    required: ['clave'],
+    additionalProperties: false,
+  },
+  async ejecutar(args, ctx) {
+    const { usuario } = ctx;
+    if (!ctx.formularioAbierto) {
+      throw new ErrorDeUso('El usuario no tiene abierto el formulario de cotización. Primero debe abrirlo (o prepara la cotización con preparar_solicitud).');
+    }
+    const op = String(args.operacion || 'RT').trim().toUpperCase();
+    if (!OPERACIONES[op]) throw new ErrorDeUso('operacion debe ser RT, CT, IN, IM o ES.');
+    // Si la clave llega con el prefijo de operación ("RT-PARABUS"), se le quita.
+    let clave = claveArticulo(String(args.clave || ''));
+    if (clave.startsWith(`${op}-`)) clave = clave.slice(op.length + 1);
+    if (!clave) throw new ErrorDeUso('Falta la clave del artículo, p. ej. "PARABUS-GDL".');
+    if (/^DIG-\d+-[A-Z]+$/.test(clave) || clave.endsWith('-QR') || clave.split('-').some(x => x === 'UDC' || x === 'AICM')) {
+      throw new ErrorDeUso('Esa clave está reservada en el sistema; usa otra que describa el artículo.');
+    }
+    const articulo = `${op}-${clave}`;
+
+    const caras = entero(args.caras, 'caras', 0, 100000);
+    const bonificacion = entero(args.bonificacion, 'bonificacion', 0, 100000);
+    if (op !== 'RT' && (bonificacion || 0) > 0) throw new ErrorDeUso('Solo los artículos de renta (RT) llevan bonificación.');
+    if (op === 'RT' && caras !== undefined && bonificacion !== undefined && bonificacion > caras) {
+      throw new ErrorDeUso('La bonificación no puede ser mayor que las caras de renta.');
+    }
+    const tarifa = args.tarifa_publica !== undefined ? Number(args.tarifa_publica) : undefined;
+    if (tarifa !== undefined && (!Number.isFinite(tarifa) || tarifa < 0)) throw new ErrorDeUso('tarifa_publica inválida.');
+
+    // Plaza, formato, tipo y NSE: solo valores que existan en el inventario.
+    // Primero coincidencia exacta: normalizar() quita símbolos y confundiría 'C+' con 'C'.
+    const igual = (lista: unknown, v: string) => {
+      const ops = (Array.isArray(lista) ? lista : []).map(String);
+      const exacto = v.trim().toUpperCase();
+      return ops.find(x => x.trim().toUpperCase() === exacto) || ops.find(x => normalizar(x) === normalizar(v) && !/[+/]/.test(x + v));
+    };
+    let plaza: string | undefined;
+    let opciones: Fila = {};
+    if (texto(args.plaza, 80)) {
+      const pl = await resolverPlaza(usuario, String(args.plaza));
+      plaza = pl.plaza;
+      opciones = (await apiGet<{ data: Fila }>(usuario, '/solicitudes/inventario-options', { estado: pl.estados.join(',') })).data || {};
+    }
+    const filtros = await filtrosInventario(usuario);
+    let formato: string | undefined;
+    if (texto(args.formato, 120)) {
+      const pedidos = String(args.formato).split(',').map(x => x.trim()).filter(Boolean);
+      const hallados = pedidos.map(p => igual(filtros.formatos, p) || igual(opciones.formatos, p));
+      const malos = pedidos.filter((_, i) => !hallados[i]);
+      if (malos.length) throw new ErrorDeUso(`No existe el formato "${malos.join(', ')}". Formatos: ${(filtros.formatos || []).join(', ')}.`);
+      formato = hallados.join(', ');
+    }
+    const tipo = args.tipo === 'Tradicional' || args.tipo === 'Digital' ? args.tipo : undefined;
+    const nsePedido = Array.isArray(args.nse) ? args.nse.map(x => String(x).trim()).filter(Boolean).slice(0, 10) : [];
+    const nseTodos = nsePedido.some(n => /^(todos|todas|all|cualquiera|cualquier|\*)$/i.test(n));
+    let nse: string[] | undefined;
+    if (!nseTodos && nsePedido.length) {
+      const validos: unknown = plaza ? opciones.nse : filtros.nse;
+      const hallados = nsePedido.map(n => igual(validos, n));
+      const malos = nsePedido.filter((_, i) => !hallados[i]);
+      if (malos.length) throw new ErrorDeUso(`NSE no disponible${plaza ? ` en ${plaza}` : ''}: ${malos.join(', ')}. Opciones: ${(Array.isArray(validos) ? validos : []).join(', ')}.`);
+      nse = hallados as string[];
+    }
+
+    const fechaInicio = fechaValida(args.fecha_inicio, 'fecha_inicio');
+    const fechaFin = fechaValida(args.fecha_fin, 'fecha_fin') ?? (fechaInicio ? undefined : undefined);
+    if (fechaFin && !fechaInicio) throw new ErrorDeUso('fecha_fin requiere fecha_inicio.');
+    if (fechaInicio && fechaFin && fechaFin < fechaInicio) throw new ErrorDeUso('La fecha de fin no puede ser anterior a la de inicio.');
+
+    const datos: OrdenCircuito = {
+      articulo,
+      plaza,
+      formato,
+      tipo,
+      nse: nse && nse.length ? nse : undefined,
+      nseTodos: nseTodos || undefined,
+      fechaInicio,
+      fechaFin,
+      renta: op === 'CT' ? undefined : caras,
+      bonificacion: op === 'RT' ? bonificacion : undefined,
+      tarifaPublica: op === 'CT' ? undefined : tarifa,
+      descripcion: [
+        articulo,
+        plaza || '',
+        caras !== undefined && op !== 'CT' ? `${caras} caras` : '',
+        bonificacion && op === 'RT' ? `+${bonificacion} bonif.` : '',
+        fechaInicio ? (fechaFin && fechaFin !== fechaInicio ? `${fechaInicio} a ${fechaFin}` : fechaInicio) : '',
+      ].filter(Boolean).join(' · '),
+    };
+    ponerAccion(ctx, { tipo: 'llenar_circuito', datos });
+
+    return {
+      listo: true,
+      instruccion:
+        'Dile que dé clic en el botón que aparece debajo de tu respuesta para llenar el circuito en el formulario, que revise los campos ' +
+        'y dé "Agregar". Lo que no se llenó lo completa ahí.',
+      articulo: { codigo: articulo, operacion: OPERACIONES[op] },
+      importe: op !== 'CT' && caras !== undefined && tarifa !== undefined ? Math.round(caras * tarifa * 100) / 100 : undefined,
+      aviso: op === 'RT' && (bonificacion || 0) > 0 ? `La bonificación se registra con el artículo BF-${clave}.` : undefined,
+      sin_llenar: [
+        !plaza ? 'plaza' : '',
+        !formato ? 'formato' : '',
+        !tipo ? 'tipo' : '',
+        !nseTodos && (!nse || !nse.length) ? 'NSE' : '',
+        !fechaInicio || !fechaFin ? 'fechas' : '',
+        caras === undefined && op !== 'CT' ? 'caras' : '',
+        tarifa === undefined && op !== 'CT' ? 'tarifa' : '',
+        tipo === 'Digital' ? 'horario (hora de inicio y fin, solo digital)' : '',
+      ].filter(Boolean),
+    };
+  },
+};
+
+export const herramientasSolicitud: HerramientaChat[] = PERIODOS_LIBRES
+  ? [buscarCliente, usuariosAsignables, opcionesInventario, prepararCotizacion, llenarCircuitoDemo]
+  : [buscarCliente, usuariosAsignables, buscarArticulo, evaluarCircuito, prepararSolicitud, opcionesInventario, llenarCircuito];

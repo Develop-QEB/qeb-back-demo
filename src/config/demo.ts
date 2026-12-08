@@ -29,12 +29,12 @@ export const AUTORIZACION_ELIMINACION_HABILITADA = false;
 export const PERIODOS_LIBRES = true;
 
 /**
- * QEBooh: armar solicitudes desde el chat (botones "Abrir solicitud prellenada" y
- * "Llenar circuito"). Apagado en el demo: el formulario de solicitud del demo trabaja
- * con fechas libres y todavía no está conectado al chat. Con `false` QEBooh no recibe
- * esas herramientas; las de consulta funcionan igual.
+ * QEBooh: armar cotizaciones desde el chat (botones "Abrir cotización prellenada" y
+ * "Llenar circuito"). El demo usa su propia versión de esas herramientas
+ * (src/mcp/solicitud.ts): periodo por fechas y artículo capturado a mano. Con `false`
+ * QEBooh no recibe esas herramientas; las de consulta funcionan igual.
  */
-export const QEBOOH_PRELLENADO_SOLICITUD = false;
+export const QEBOOH_PRELLENADO_SOLICITUD = true;
 
 /**
  * Nota que se agrega a las instrucciones de QEBooh (con herramientas) y del conector MCP
@@ -42,6 +42,7 @@ export const QEBOOH_PRELLENADO_SOLICITUD = false;
  * Sale de los interruptores de arriba: si se enciende uno, su renglón desaparece.
  */
 export const NOTA_ASISTENTE_DEMO = [
+  'En pantalla el modulo de Solicitudes se llama "Cotizaciones" (menu Cotizaciones, boton "Nueva Cotizacion"). Cuando el usuario diga cotizacion se refiere a eso, que tu base de conocimiento llama solicitud: hablale siempre de "cotizacion" y no le pidas crear primero una solicitud. El flujo es Cotizacion -> Propuesta -> Campaña. El modulo Cotizaciones esta en la ruta /solicitudes: si pones un enlace a Cotizaciones usa [NAV:/solicitudes|Ir a Cotizaciones], nunca /campanas.',
   !AUTORIZACIONES_DIRECCION_HABILITADAS
     ? 'No hay autorizaciones de Direccion (DG/DCM): todo circuito queda aprobado al crearse y no se generan tareas de autorizacion. No hables de DG, DCM ni de mandar circuitos a autorizacion.'
     : '',

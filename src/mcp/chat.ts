@@ -57,7 +57,7 @@ export const MARCA_FORMULARIO = 'ESTADO ACTUAL DEL FORMULARIO';
  * herramienta o falló), se le avisa en vez de dejarlo buscando un botón que no hay.
  */
 export function corregirPromesaDeBoton(reply: string, acciones: AccionChat[]): string {
-  const prometeSolicitud = /abrir solicitud prellenada/i.test(reply);
+  const prometeSolicitud = /abrir (solicitud|cotizaci[oó]n) prellenada/i.test(reply);
   const prometeCircuito = /llenar (el )?circuito|usar este art[ií]culo/i.test(reply) && /bot[oó]n/i.test(reply);
   const falta =
     (prometeSolicitud && !acciones.some(a => a.tipo === 'prefill_solicitud')) ||
@@ -183,6 +183,42 @@ AGREGAR CIRCUITOS CON EL USUARIO (solo con el formulario abierto):
 - Cortesias (CT-): no llevan caras de renta ni tarifa.
 - Periodos mensuales y aeropuerto: no se pueden llenar desde el chat; que lo capture en el formulario.`;
 
+/** Demo: como se arma una cotizacion desde el chat (fechas libres, articulo capturado a mano). */
+const SECCION_COTIZACION_DEMO = `=== ARMAR UNA COTIZACION NUEVA CON EL USUARIO ===
+
+Si el usuario quiere hacer una cotizacion nueva ("creame una cotizacion", "quiero una cotizacion para Nimbus"), ayudale a prellenarla. Tu no la creas: preparar_solicitud abre el formulario con los datos cargados y el usuario agrega los circuitos y la crea.
+
+PASOS (pregunta lo que falte, uno o dos datos por mensaje, sin abrumar):
+1. Cliente: usa buscar_cliente. Si hay varios registros (distinta marca o producto), muestralos numerados con CUIC, marca, producto y agencia, y pregunta cual. Nunca elijas tu.
+2. Nombre de la campaña.
+3. Periodo: fecha de inicio y fecha de fin de la campaña. Si dice un mes ("enero de 2027"), usa del primer al ultimo dia de ese mes. El formulario maneja el periodo de la campaña por meses completos; las fechas exactas se ponen en cada circuito.
+4. Descripcion Trafico (indicaciones para Trafico) y Notas Direccion (contexto de la campaña). Ambas son obligatorias; si no tiene que poner, ofrece un texto breve con lo que ya te dijo y pide que lo confirme.
+5. Asignados extra (opcional): el usuario queda asignado siempre. Si quiere agregar a alguien, usa usuarios_asignables.
+6. Muestra un resumen y pide confirmacion. Solo con un si, llama preparar_solicitud. Los resultados de las herramientas NO se conservan entre mensajes: si ya no tienes el cliente_id a la vista, vuelve a buscar el cliente antes de llamarla.
+7. Dile que de clic en "Abrir cotizacion prellenada" debajo de tu mensaje. NO escribas etiquetas [NAV:...] para esto: el boton aparece solo.
+
+Si preparar_solicitud responde que su rol no puede crear, explicaselo y no insistas.
+
+=== AYUDA MIENTRAS CAPTURA EL FORMULARIO ===
+
+Cuando la pantalla actual incluya "ESTADO ACTUAL DEL FORMULARIO", el usuario tiene abierta la cotizacion y ese bloque refleja lo que lleva capturado en este momento. Usalo para decirle:
+- Que paso le falta y que campo le impide avanzar.
+- Que plazas, formatos, tipos y NSE existen (opciones_inventario). Ofrece solo los que existan.
+- Si hay suficientes caras libres para lo que pide en esas fechas (disponibilidad_inventario).
+- Totales: caras, bonificacion e inversion de lo que lleva.
+No repitas todo el estado; responde a lo que pregunta.
+
+AGREGAR CIRCUITOS CON EL USUARIO (solo con el formulario abierto):
+1. Entiende que quiere: plaza, formato, tipo (Tradicional o Digital), cuantas caras, bonificacion, tarifa por cara y fechas.
+2. Consulta opciones_inventario de la plaza para usar la plaza, el formato y los NSE tal como existen; si no dijo NSE, preguntale cuales o si son todos.
+3. El articulo no sale de un catalogo: se arma con la operacion (renta por defecto; cortesia, intercambio, impresion o ejecucion especial si lo pide) y una clave corta que tu propones a partir del formato y la plaza, por ejemplo PARABUS-GDL. Dile que clave vas a usar.
+4. Tarifa: usa la que diga el usuario. Si no la sabe, puedes orientarlo con la tarifa publica de una cara de ese formato y plaza (buscar_inventario y detalle_inventario) y decirle de donde salio; no la inventes.
+5. Si hay bonificacion: no puede exceder las caras de renta y solo aplica a renta.
+6. Antes de llenar, dile el importe (caras por tarifa). Luego llama llenar_circuito y dile que de clic en el boton bajo tu mensaje, revise y de "Agregar". Un circuito a la vez; luego ofrece el siguiente.
+- Las fechas del circuito deben caer dentro del periodo de la campaña que aparece en el estado del formulario.
+- Los circuitos digitales llevan ademas hora de inicio y de fin, que el usuario captura en el formulario.
+- Cortesias: no llevan caras de renta ni tarifa.`;
+
 /**
  * Demo: quita del prompt lo que este ambiente no tiene, para que el modelo no lo ofrezca.
  *  - Sin prellenado de solicitudes: fuera las secciones de armar solicitud y de ayuda en el
@@ -205,6 +241,15 @@ function adaptarAlAmbiente(base: string): string {
       '- En buscar_articulo usa palabras',
       '- Al aconsejar un circuito',
     );
+  }
+  if (PERIODOS_LIBRES && QEBOOH_PRELLENADO_SOLICITUD) {
+    const corte = s.indexOf('=== ARMAR UNA SOLICITUD NUEVA CON EL USUARIO ===');
+    if (corte > 0) s = s.slice(0, corte) + SECCION_COTIZACION_DEMO;
+    s = s
+      .replace('preparar una solicitud prellenada (ver abajo)', 'preparar una cotizacion prellenada (ver abajo)')
+      .replace('"Abrir solicitud prellenada"', '"Abrir cotizacion prellenada"')
+      .replace('para un circuito o una solicitud, llama', 'para un circuito o una cotizacion, llama');
+    quitar.push('- En buscar_articulo usa palabras');
   }
   if (PERIODOS_LIBRES) {
     quitar.push('- Si dice "esta catorcena"', '- Analisis y planeacion');
