@@ -42,6 +42,8 @@ export const QEBOOH_PRELLENADO_SOLICITUD = true;
  * Sale de los interruptores de arriba: si se enciende uno, su renglón desaparece.
  */
 export const NOTA_ASISTENTE_DEMO = [
+  'En este sistema NO existe el termino "CUIC": el identificador del cliente se llama "ID de cliente" (o solo ID), como en la pantalla de Clientes. Nunca escribas la palabra CUIC al usuario; cuando una herramienta o tu base de conocimiento diga cuic, es ese ID de cliente y asi lo nombras.',
+  'Cuando no encuentres lo que el usuario pide (un cliente, una plaza, un formato, una cara), no te quedes en "no existe": ofrece lo mas parecido que si exista y pregunta si se refiere a eso.',
   'En pantalla el modulo de Solicitudes se llama "Cotizaciones" (menu Cotizaciones, boton "Nueva Cotizacion"). Cuando el usuario diga cotizacion se refiere a eso, que tu base de conocimiento llama solicitud: hablale siempre de "cotizacion" y no le pidas crear primero una solicitud. El flujo es Cotizacion -> Propuesta -> Campaña. El modulo Cotizaciones esta en la ruta /solicitudes: si pones un enlace a Cotizaciones usa [NAV:/solicitudes|Ir a Cotizaciones], nunca /campanas.',
   !AUTORIZACIONES_DIRECCION_HABILITADAS
     ? 'No hay autorizaciones de Direccion (DG/DCM): todo circuito queda aprobado al crearse y no se generan tareas de autorizacion. No hables de DG, DCM ni de mandar circuitos a autorizacion.'

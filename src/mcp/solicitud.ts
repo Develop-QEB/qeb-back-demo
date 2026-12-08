@@ -1,6 +1,6 @@
 import { apiGet, apiPost } from './api';
 import type { UsuarioMcp } from './auth';
-import { ErrorDeUso, dia, entero, hoyCdmx, normalizar, numero, sumarDias, tablaCatorcenas, texto } from './tools';
+import { ErrorDeUso, consultarDisponibles, dia, directorioClientes, entero, hoyCdmx, normalizar, numero, sumarDias, tablaCatorcenas, texto } from './tools';
 import { ROLES_CREAR_SOLICITUD } from '../utils/permissions';
 import { PERIODOS_LIBRES } from '../config/demo';
 
@@ -121,6 +121,56 @@ const resumenCliente = (c: Fila) => ({
   aeropuerto: esAeropuerto(c) || undefined,
 });
 
+/** Distancia de edición entre dos palabras (letras cambiadas, de más o de menos). */
+function distancia(a: string, b: string): number {
+  const fila = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    let diag = fila[0];
+    fila[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const arriba = fila[j];
+      fila[j] = Math.min(fila[j] + 1, fila[j - 1] + 1, diag + (a[i - 1] === b[j - 1] ? 0 : 1));
+      diag = arriba;
+    }
+  }
+  return fila[b.length];
+}
+
+const palabrasDe = (s: unknown) =>
+  String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().split(/[^a-z0-9]+/).filter(p => p.length >= 3);
+
+/**
+ * Clientes con nombre PARECIDO a lo que escribió el usuario, para cuando la búsqueda
+ * exacta no encuentra nada (un error de dedo: "Salaria" por "Solaria"). Compara palabra
+ * por palabra contra nombre, razón social y marca; tolera 1 letra en palabras cortas y 2
+ * en largas. Devuelve los mejores, primero los que coinciden en más palabras.
+ */
+async function clientesParecidos(usuario: UsuarioMcp, busqueda: string): Promise<Fila[]> {
+  const buscadas = palabrasDe(busqueda);
+  if (!buscadas.length) return [];
+  const dir = await directorioClientes(usuario);
+  const puntuados: { c: Fila; aciertos: number; error: number }[] = [];
+  for (const c of dir.porId.values()) {
+    const propias = [...new Set([...palabrasDe(c.T0_U_Cliente), ...palabrasDe(c.T0_U_RazonSocial), ...palabrasDe(c.T2_U_Marca)])];
+    let aciertos = 0;
+    let error = 0;
+    for (const b of buscadas) {
+      const tolerancia = b.length >= 7 ? 2 : 1;
+      let mejor = Infinity;
+      for (const p of propias) {
+        if (Math.abs(p.length - b.length) > tolerancia) continue;
+        mejor = Math.min(mejor, distancia(b, p));
+      }
+      if (mejor <= tolerancia) { aciertos++; error += mejor; }
+    }
+    if (aciertos > 0) puntuados.push({ c, aciertos, error });
+  }
+  return puntuados
+    .sort((x, y) => y.aciertos - x.aciertos || x.error - y.error || String(x.c.T0_U_Cliente).localeCompare(String(y.c.T0_U_Cliente)))
+    .slice(0, 8)
+    .map(x => x.c);
+}
+
 const buscarCliente: HerramientaChat = {
   name: 'buscar_cliente',
   description:
@@ -138,6 +188,17 @@ const buscarCliente: HerramientaChat = {
     if (!busqueda || busqueda.length < 2) throw new ErrorDeUso('Escribe al menos 2 letras del cliente.');
     const r = await apiGet<{ data: Fila[] }>(usuario, '/clientes/full', { search: busqueda });
     const filas = r.data || [];
+    if (filas.length === 0) {
+      // Nada exacto: puede ser un error de dedo. Se ofrecen los de nombre parecido.
+      const parecidos = await clientesParecidos(usuario, busqueda);
+      if (parecidos.length) {
+        return {
+          total: 0,
+          parecidos: parecidos.map(resumenCliente),
+          nota: `No hay ningún cliente que se llame exactamente "${busqueda}", pero estos tienen un nombre parecido. Pregúntale al usuario si se refiere a alguno (di el nombre correcto); no elijas por él ni digas que el cliente no existe.`,
+        };
+      }
+    }
     return {
       total: filas.length,
       clientes: filas.slice(0, 20).map(resumenCliente),
@@ -920,6 +981,108 @@ const llenarCircuitoDemo: HerramientaChat = {
   },
 };
 
+// ---------------------------------------------------------------------------
+// sugerir_circuitos (demo): qué conviene proponer según lo que hay libre
+// ---------------------------------------------------------------------------
+
+const ABREV_PLAZA: Record<string, string> = {
+  guadalajara: 'GDL', monterrey: 'MTY', ciudaddemexicoam: 'CDMX', ciudaddemexico: 'CDMX', puebla: 'PUE', merida: 'MID',
+  queretaro: 'QRO', tijuana: 'TIJ', leon: 'LEON', cancun: 'CUN', toluca: 'TOL',
+};
+
+const mediana = (xs: number[]) => {
+  const o = xs.filter(x => x > 0).sort((a, b) => a - b);
+  return o.length ? o[Math.floor(o.length / 2)] : 0;
+};
+
+const sugerirCircuitos: HerramientaChat = {
+  name: 'sugerir_circuitos',
+  description:
+    'Recomienda circuitos para una cotización a partir del inventario real: por plaza, formato y tipo dice cuántas caras hay LIBRES en las ' +
+    'fechas, su tarifa pública típica, los NSE que hay y una clave de artículo sugerida. Con presupuesto, calcula cuántas caras alcanzan ' +
+    'en cada opción. Úsala cuando el usuario pida una recomendación, no sepa qué circuitos poner, pregunte "qué me conviene" o al ' +
+    'empezar a agregar circuitos. Sin plaza revisa todas. Es orientativa: las reservas tentativas de otras propuestas no ocupan.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      fecha_inicio: { type: 'string', description: 'Inicio del periodo, AAAA-MM-DD (normalmente el de la campaña).' },
+      fecha_fin: { type: 'string', description: 'Fin del periodo, AAAA-MM-DD.' },
+      plaza: { type: 'string', description: 'Opcional: solo esa plaza. Si se omite, todas.' },
+      tipo: { type: 'string', enum: ['Tradicional', 'Digital'], description: 'Opcional.' },
+      presupuesto: { type: 'number', minimum: 0, description: 'Opcional: presupuesto total del cliente, para calcular cuántas caras alcanzan.' },
+    },
+    required: ['fecha_inicio', 'fecha_fin'],
+    additionalProperties: false,
+  },
+  async ejecutar(args, { usuario }) {
+    const desde = fechaValida(args.fecha_inicio, 'fecha_inicio');
+    const hasta = fechaValida(args.fecha_fin, 'fecha_fin');
+    if (!desde || !hasta) throw new ErrorDeUso('Indica fecha_inicio y fecha_fin (AAAA-MM-DD).');
+    if (hasta < desde) throw new ErrorDeUso('La fecha de fin no puede ser anterior a la de inicio.');
+    const presupuesto = args.presupuesto !== undefined ? Number(args.presupuesto) : undefined;
+    if (presupuesto !== undefined && (!Number.isFinite(presupuesto) || presupuesto < 0)) throw new ErrorDeUso('presupuesto inválido.');
+    const soloTipo = args.tipo === 'Tradicional' || args.tipo === 'Digital' ? args.tipo : undefined;
+
+    let plazas: { plaza: string; estado: string }[];
+    if (texto(args.plaza, 80)) {
+      const pl = await resolverPlaza(usuario, String(args.plaza));
+      plazas = [{ plaza: pl.plaza, estado: pl.plaza === CDMX_AM ? 'Ciudad de México,Estado de México' : pl.plaza }];
+    } else {
+      const f = await filtrosInventario(usuario);
+      plazas = (Array.isArray(f.plazas) ? f.plazas : []).slice(0, 8).map((p: Fila) => ({ plaza: String(p.plaza), estado: String(p.plaza) }));
+    }
+    if (!plazas.length) throw new ErrorDeUso('No hay plazas con inventario.');
+
+    const opciones: Fila[] = [];
+    for (const { plaza, estado } of plazas) {
+      const [libres, todas] = await Promise.all([
+        consultarDisponibles(usuario, { estado, tipo: soloTipo, fecha_inicio: desde, fecha_fin: hasta }),
+        consultarDisponibles(usuario, { estado, tipo: soloTipo }),
+      ]);
+      const idsLibres = new Set(libres.map(x => x.id));
+      const grupos = new Map<string, Fila[]>();
+      for (const c of todas) {
+        const k = `${c.mueble || 'SIN FORMATO'}|${c.tradicional_digital || 'Tradicional'}`;
+        grupos.set(k, [...(grupos.get(k) || []), c]);
+      }
+      for (const [k, caras] of grupos) {
+        const [formato, tipo] = k.split('|');
+        const digital = tipo === 'Digital';
+        // Las digitales rotan anuncios: no compiten por espacio, siempre están disponibles.
+        const disponibles = digital ? caras : caras.filter(c => idsLibres.has(c.id));
+        if (!disponibles.length) continue;
+        const tarifa = mediana(disponibles.map(c => Number(c.tarifa_publica) || 0));
+        const abrev = ABREV_PLAZA[normalizar(plaza)] || claveArticulo(plaza).slice(0, 12);
+        const alcanzan = presupuesto !== undefined && tarifa > 0 ? Math.min(disponibles.length, Math.floor(presupuesto / tarifa)) : undefined;
+        opciones.push({
+          plaza,
+          formato,
+          tipo,
+          caras_libres: disponibles.length,
+          caras_totales: caras.length,
+          con_reserva_tentativa: digital ? undefined : disponibles.filter(c => Number(c.reservas_tentativas_count) > 0).length || undefined,
+          tarifa_publica_tipica: tarifa || undefined,
+          nse: [...new Set(disponibles.map(c => String(c.nivel_socioeconomico || '')).filter(Boolean))].sort(),
+          clave_sugerida: `${claveArticulo(formato)}-${abrev}`,
+          con_presupuesto: alcanzan !== undefined ? { caras_que_alcanzan: alcanzan, importe: Math.round(alcanzan * tarifa * 100) / 100 } : undefined,
+        });
+      }
+    }
+    opciones.sort((a, b) => b.caras_libres - a.caras_libres);
+    if (!opciones.length) {
+      return { periodo: `${desde} a ${hasta}`, opciones: [], nota: 'No hay caras libres en esas fechas. Propón otras fechas u otra plaza.' };
+    }
+    return {
+      periodo: `${desde} a ${hasta}`,
+      presupuesto,
+      opciones: opciones.slice(0, 20),
+      nota:
+        'Propón 2 o 3 opciones concretas (plaza, formato, caras, tarifa e importe) y di por qué: cuántas hay libres y a qué tarifa. La tarifa es ' +
+        'la pública del inventario, de referencia: el usuario puede cambiarla. Número par de caras cuando se pueda. Es una foto del momento.',
+    };
+  },
+};
+
 export const herramientasSolicitud: HerramientaChat[] = PERIODOS_LIBRES
-  ? [buscarCliente, usuariosAsignables, opcionesInventario, prepararCotizacion, llenarCircuitoDemo]
+  ? [buscarCliente, usuariosAsignables, opcionesInventario, sugerirCircuitos, prepararCotizacion, llenarCircuitoDemo]
   : [buscarCliente, usuariosAsignables, buscarArticulo, evaluarCircuito, prepararSolicitud, opcionesInventario, llenarCircuito];

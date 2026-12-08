@@ -143,7 +143,7 @@ let clientesCache: { dir: DirectorioClientes; hasta: number } | null = null;
 let clientesEnCurso: Promise<DirectorioClientes> | null = null;
 
 /** Catálogo de clientes (~600 filas, 420 KB): 10 min en memoria, una sola descarga a la vez. */
-async function directorioClientes(usuario: UsuarioMcp): Promise<DirectorioClientes> {
+export async function directorioClientes(usuario: UsuarioMcp): Promise<DirectorioClientes> {
   if (clientesCache && clientesCache.hasta > Date.now()) return clientesCache.dir;
   if (!clientesEnCurso) {
     clientesEnCurso = apiGet<{ data: Fila[] }>(usuario, '/clientes/full')
@@ -1634,7 +1634,7 @@ function exigirCupoDisponibilidad(usuario: UsuarioMcp): void {
   }
 }
 
-async function consultarDisponibles(usuario: UsuarioMcp, params: Record<string, string | undefined>): Promise<Fila[]> {
+export async function consultarDisponibles(usuario: UsuarioMcp, params: Record<string, string | undefined>): Promise<Fila[]> {
   const clave = JSON.stringify(params);
   const c = dispoCache.get(clave);
   if (c && c.hasta > Date.now()) return c.filas;
