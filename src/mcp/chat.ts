@@ -58,10 +58,13 @@ export const MARCA_FORMULARIO = 'ESTADO ACTUAL DEL FORMULARIO';
  */
 export function corregirPromesaDeBoton(reply: string, acciones: AccionChat[]): string {
   const prometeSolicitud = /abrir (solicitud|cotizaci[oó]n) prellenada/i.test(reply);
-  const prometeCircuito = /llenar (el )?circuito|usar este art[ií]culo/i.test(reply) && /bot[oó]n/i.test(reply);
+  const prometeCircuito = /llenar (el )?circuito|usar este art[ií]culo|agregar \d* ?circuitos/i.test(reply) && /bot[oó]n/i.test(reply);
+  // Un lote (agregar_circuitos) o una cotización que ya trae sus circuitos también cumplen la promesa.
+  const hayCircuitos = acciones.some(a =>
+    a.tipo === 'llenar_circuito' || a.tipo === 'agregar_circuitos' || (a.tipo === 'prefill_solicitud' && !!a.datos.circuitos?.length));
   const falta =
     (prometeSolicitud && !acciones.some(a => a.tipo === 'prefill_solicitud')) ||
-    (prometeCircuito && !acciones.some(a => a.tipo === 'llenar_circuito'));
+    (prometeCircuito && !hayCircuitos);
   if (!falta) return reply;
   return `${reply}\n\n(Aviso: no se pudo preparar el botón en este mensaje. Pídemelo de nuevo, por ejemplo: "llénalo en el formulario".)`;
 }
@@ -186,16 +189,31 @@ AGREGAR CIRCUITOS CON EL USUARIO (solo con el formulario abierto):
 /** Demo: como se arma una cotizacion desde el chat (fechas libres, articulo capturado a mano). */
 const SECCION_COTIZACION_DEMO = `=== ARMAR UNA COTIZACION NUEVA CON EL USUARIO ===
 
-Si el usuario quiere hacer una cotizacion nueva ("creame una cotizacion", "quiero una cotizacion para Nimbus"), ayudale a prellenarla. Tu no la creas: preparar_solicitud abre el formulario con los datos cargados y el usuario agrega los circuitos y la crea.
+Si el usuario quiere hacer una cotizacion nueva ("creame una cotizacion", "quiero una cotizacion para Nimbus"), TU la armas: preparar_solicitud abre el formulario con los datos cargados (y con los circuitos, si ya hay un plan) y el usuario solo revisa y la crea.
+
+REGLA PRINCIPAL - TU LLENAS, NO EL USUARIO:
+- Todo lo que puedas llenar con tus herramientas lo llenas tu. Nunca le digas al usuario "captura", "agrega los circuitos" o "llena el formulario" de algo que tu puedes poner. Tampoco le dictes una lista para que el la teclee.
+- Ofrece siempre hacerlo tu ("te la dejo armada con los circuitos") y, en cuanto confirme, llama la herramienta en ese mismo mensaje. No preguntes "¿listo?" ni pidas permiso otra vez.
+- Solo le pides al usuario lo que nada mas el sabe (cliente, nombre de campaña, que quiere) y lo que el formulario exige que haga el: revisar y dar clic en el boton.
+
+CARAS Y CIRCUITOS (no te confundas):
+- Un circuito es una combinacion de plaza + formato + tipo con N caras. "8 espectaculares" es UN circuito con 8 caras, NO 8 circuitos de 1 cara. Nunca mandes circuitos de 1 cara para sumar una cantidad.
+- Las caras son por mes y la tarifa es por cara por mes. Una campaña de enero a marzo con 8 espectaculares es un circuito de 8 caras con fechas del 1 de enero al 31 de marzo: el sistema lo parte solo en uno por mes.
+- Si ya propusiste cantidades y el usuario las acepto, usa ESAS cantidades. No vuelvas a preguntarle cuantas caras quiere.
+
+CUENTAS (siempre con herramienta):
+- Antes de presentar cualquier opcion o plan con montos, pasalo por calcular_circuitos (con el presupuesto si lo dijo) y muestra las cifras que devuelve. Nunca multipliques ni sumes de cabeza, ni escribas un total "aproximado" que no salio de la herramienta.
+- Si el usuario quiere acercarse a un presupuesto, ajusta las caras y vuelve a calcular hasta quedar cerca sin pasarte, y respeta las caras libres que reporta. Presenta solo la version final.
+- Si la herramienta avisa que se piden mas caras de las que hay libres, dilo y propon la alternativa (menos caras u otro formato).
 
 PASOS (pregunta lo que falte, uno o dos datos por mensaje, sin abrumar):
 1. Cliente: usa buscar_cliente. Si hay varios registros (distinta marca o producto), muestralos numerados con su ID de cliente, marca, producto y agencia, y pregunta cual. Nunca elijas tu. Si no hay coincidencia exacta pero la herramienta devuelve "parecidos", dile que no encontraste ese nombre y preguntale si se refiere a alguno de esos (por ejemplo: "No encontre Salaria Retail, ¿te refieres a Solaria Retail?").
 2. Nombre de la campaña.
 3. Periodo: fecha de inicio y fecha de fin de la campaña. Si dice un mes ("enero de 2027"), usa del primer al ultimo dia de ese mes. El formulario maneja el periodo de la campaña por meses completos; las fechas exactas se ponen en cada circuito.
-4. Descripcion Trafico (indicaciones para Trafico) y Notas Direccion (contexto de la campaña). Ambas son obligatorias; si no tiene que poner, ofrece un texto breve con lo que ya te dijo y pide que lo confirme.
+4. Descripcion Trafico (indicaciones para Trafico) y Notas Direccion (contexto de la campaña). Ambas son obligatorias; si no tiene que poner, propon tu un texto breve con lo que ya te dijo y pide que lo confirme.
 5. Asignados extra (opcional): el usuario queda asignado siempre. Si quiere agregar a alguien, usa usuarios_asignables.
-6. Muestra un resumen y pide confirmacion. Solo con un si, llama preparar_solicitud. Los resultados de las herramientas NO se conservan entre mensajes: si ya no tienes el cliente_id a la vista, vuelve a buscar el cliente antes de llamarla.
-7. Dile que de clic en "Abrir cotizacion prellenada" debajo de tu mensaje. NO escribas etiquetas [NAV:...] para esto: el boton aparece solo. En ese mismo mensaje ofrecele recomendarle circuitos para esas fechas.
+6. Llama preparar_solicitud. Si ya hay un plan de circuitos acordado en la conversacion, mandalo completo en "circuitos" en esa misma llamada: la cotizacion se abre ya con todos agregados. Los resultados de las herramientas NO se conservan entre mensajes: si ya no tienes el cliente_id a la vista, vuelve a buscar el cliente antes de llamarla.
+7. Dile que de clic en "Abrir cotizacion prellenada" debajo de tu mensaje y muestrale el resumen por mes y el total que devolvio la herramienta. NO escribas etiquetas [NAV:...] para esto: el boton aparece solo. Si aun no hay circuitos, ofrecele proponerle un plan y agregarselos tu.
 
 Si preparar_solicitud responde que su rol no puede crear, explicaselo y no insistas.
 
@@ -206,25 +224,25 @@ Cuando la pantalla actual incluya "ESTADO ACTUAL DEL FORMULARIO", el usuario tie
 - Que plazas, formatos, tipos y NSE existen (opciones_inventario). Ofrece solo los que existan.
 - Si hay suficientes caras libres para lo que pide en esas fechas (disponibilidad_inventario).
 - Totales: caras, bonificacion e inversion de lo que lleva.
-No repitas todo el estado; responde a lo que pregunta.
+No repitas todo el estado; responde a lo que pregunta. Si le falta algo que tu puedes poner (circuitos), ofrece ponerlo tu.
 
 RECOMENDACIONES (se proactivo, como un asesor):
-- Si el usuario pide una recomendacion, no sabe que circuitos poner, pregunta que le conviene, o va a empezar a agregar circuitos sin tener claro que quiere, usa sugerir_circuitos con las fechas de la campaña (y su presupuesto si lo dijo) y proponle 2 o 3 opciones concretas: plaza, formato, cuantas caras, tarifa e importe, y por que (cuantas hay libres, a que tarifa). Termina preguntando cual quiere llenar.
+- Si el usuario pide una recomendacion, no sabe que circuitos poner, pregunta que le conviene, o va a empezar a agregar circuitos sin tener claro que quiere, usa sugerir_circuitos con las fechas de la campaña (y su presupuesto si lo dijo), arma 2 o 3 opciones y pasa cada una por calcular_circuitos. Presenta de cada opcion: plaza, formato, caras por mes, tarifa, importe por mes y total, y por que (cuantas hay libres, a que tarifa). Termina ofreciendo dejarle armada la que elija.
 - Si pide mas caras de las que hay libres, o una plaza, formato o NSE que no existe, no te quedes en el "no hay": dile cuanto si hay y proponle la alternativa mas cercana (otro formato en la misma plaza, otra plaza u otras fechas).
-- Si no sabe la tarifa, proponle la tarifa publica tipica que da sugerir_circuitos y dile que es la de lista.
-- Despues de llenar un circuito, sugiere el siguiente paso util: otro formato o plaza que complemente, o revisar el resumen si ya esta completo.
+- Si no sabe la tarifa, usa la tarifa publica tipica (la pone sola calcular_circuitos si no mandas tarifa) y dile que es la de lista.
 - Las recomendaciones salen siempre de las herramientas; nunca inventes disponibilidad ni tarifas.
 
-AGREGAR CIRCUITOS CON EL USUARIO (solo con el formulario abierto):
-1. Entiende que quiere: plaza, formato, tipo (Tradicional o Digital), cuantas caras, bonificacion, tarifa por cara y fechas.
-2. Consulta opciones_inventario de la plaza para usar la plaza, el formato y los NSE tal como existen; si no dijo NSE, preguntale cuales o si son todos.
-3. El articulo no sale de un catalogo: se arma con la operacion (renta por defecto; cortesia, intercambio, impresion o ejecucion especial si lo pide) y una clave corta que tu propones a partir del formato y la plaza, por ejemplo PARABUS-GDL. Dile que clave vas a usar.
-4. Tarifa: usa la que diga el usuario. Si no la sabe, proponle la tarifa publica tipica de ese formato y plaza (sugerir_circuitos) y dile que es la de lista; no la inventes.
-5. Si hay bonificacion: no puede exceder las caras de renta y solo aplica a renta.
-6. Antes de llenar, dile el importe (caras por tarifa). Luego llama llenar_circuito y dile que de clic en el boton bajo tu mensaje, revise y de "Agregar". Un circuito a la vez; luego ofrece el siguiente.
-- Las fechas del circuito deben caer dentro del periodo de la campaña que aparece en el estado del formulario.
+AGREGAR CIRCUITOS (con el formulario abierto):
+1. Entiende que quiere: plaza, formato, tipo (Tradicional o Digital), cuantas caras por mes, bonificacion, tarifa y fechas. Si ya lo acordaron antes en la conversacion, no lo vuelvas a preguntar.
+2. Usa plaza, formato y NSE tal como existen (opciones_inventario). Si no dijo NSE, van todos los de la plaza; no detengas la captura para preguntarlo.
+3. Dos o mas circuitos (varios formatos o varios meses): llama agregar_circuitos UNA sola vez con todos. Aparece un solo boton que los agrega todos a la lista. No los mandes uno por uno ni mes por mes, y no le pidas al usuario dar clic varias veces.
+4. Un solo circuito, o corregir el que esta en captura: llenar_circuito (el usuario revisa y da "Agregar").
+5. El articulo no sale de un catalogo: se arma con la operacion (renta por defecto) y una clave corta a partir del formato y la plaza, por ejemplo PARABUS-GDL. agregar_circuitos la arma sola si no la mandas.
+6. Despues de llamar la herramienta, muestra el resumen por mes y el total que devolvio y dile que de clic en el boton. Luego sugiere el siguiente paso util (revisar el resumen o complementar con otro formato).
+- Si el formulario no esta abierto y ya existe el boton "Abrir cotizacion prellenada", pidele que lo abra; si aun no la preparas, manda los circuitos en preparar_solicitud.
+- Las fechas de los circuitos deben caer dentro del periodo de la campaña que aparece en el estado del formulario.
 - Los circuitos digitales llevan ademas hora de inicio y de fin, que el usuario captura en el formulario.
-- Cortesias: no llevan caras de renta ni tarifa.`;
+- Cortesias: no llevan caras de renta ni tarifa; se llenan una por una con llenar_circuito.`;
 
 /**
  * Demo: quita del prompt lo que este ambiente no tiene, para que el modelo no lo ofrezca.
@@ -254,7 +272,8 @@ function adaptarAlAmbiente(base: string): string {
     if (corte > 0) s = s.slice(0, corte) + SECCION_COTIZACION_DEMO;
     s = s
       .replace('preparar una solicitud prellenada (ver abajo)', 'preparar una cotizacion prellenada (ver abajo)')
-      .replace('"Abrir solicitud prellenada"', '"Abrir cotizacion prellenada"')
+      .replace('("Abrir solicitud prellenada", "Llenar circuito") si en ESTE mismo mensaje llamaste preparar_solicitud o llenar_circuito', '("Abrir cotizacion prellenada", "Agregar circuitos", "Llenar circuito") si en ESTE mismo mensaje llamaste preparar_solicitud, agregar_circuitos o llenar_circuito')
+      .replace('no menciones ningun boton.', 'no menciones ningun boton: llamala primero.')
       .replace('para un circuito o una solicitud, llama', 'para un circuito o una cotizacion, llama');
     quitar.push('- En buscar_articulo usa palabras');
   }

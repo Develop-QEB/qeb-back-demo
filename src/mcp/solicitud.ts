@@ -34,6 +34,8 @@ export interface PrefillSolicitud {
   /** Demo (PERIODOS_LIBRES): el periodo de la campaña es un rango de meses (1-12). */
   mesInicio?: number;
   mesFin?: number;
+  /** Demo: circuitos completos con los que se abre la cotización (ya agregados a la lista). */
+  circuitos?: OrdenCircuito[];
 }
 
 /**
@@ -67,7 +69,9 @@ export interface OrdenCircuito {
 
 export type AccionChat =
   | { tipo: 'prefill_solicitud'; datos: PrefillSolicitud }
-  | { tipo: 'llenar_circuito'; datos: OrdenCircuito };
+  | { tipo: 'llenar_circuito'; datos: OrdenCircuito }
+  /** Demo: varios circuitos completos que el formulario agrega a la lista de una vez. */
+  | { tipo: 'agregar_circuitos'; datos: { circuitos: OrdenCircuito[]; total: number; descripcion: string } };
 
 export interface ContextoChat {
   usuario: UsuarioMcp;
@@ -75,6 +79,8 @@ export interface ContextoChat {
   acciones: AccionChat[];
   /** El usuario tiene abierto el formulario de solicitud (el front manda su estado). */
   formularioAbierto: boolean;
+  /** Ya hay un llenar_circuito corriendo en esta respuesta (las herramientas se ejecutan en paralelo). */
+  circuitoEnCurso?: boolean;
 }
 
 /** Deja una sola acción de cada tipo por respuesta: gana la última. */
@@ -729,6 +735,40 @@ const fechaValida = (v: unknown, nombre: string): string | undefined => {
 
 const MESES_TXT = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
 
+const MAX_CIRCUITOS_LOTE = 40;
+const MAX_RENGLONES_LOTE = 120;
+
+const ITEM_CIRCUITO = {
+  type: 'object',
+  properties: {
+    plaza: { type: 'string', description: 'Plaza, p. ej. "GUADALAJARA".' },
+    formato: { type: 'string', description: 'Formato como existe en el inventario, p. ej. "PARABÚS".' },
+    tipo: { type: 'string', enum: ['Tradicional', 'Digital'] },
+    caras: {
+      type: 'integer',
+      minimum: 1,
+      description: 'Caras de renta POR MES de este circuito. Es la cantidad completa de ese formato: "8 espectaculares" es UN circuito con caras 8, no 8 circuitos de 1.',
+    },
+    bonificacion: { type: 'integer', minimum: 0, description: 'Caras bonificadas por mes (no más que las de renta). Por defecto 0.' },
+    tarifa_publica: { type: 'number', minimum: 0, description: 'Tarifa por cara por mes. Si se omite, se usa la tarifa pública típica del inventario.' },
+    nse: { type: 'array', items: { type: 'string' }, description: 'NSE como los da opciones_inventario. Si se omite, todos los de la plaza.' },
+    fecha_inicio: { type: 'string', description: 'Inicio, AAAA-MM-DD.' },
+    fecha_fin: { type: 'string', description: 'Fin, AAAA-MM-DD. Si abarca varios meses, el sistema crea un circuito por mes.' },
+    operacion: { type: 'string', enum: ['RT', 'IN', 'ES'], description: 'Por defecto RT (renta).' },
+    clave: { type: 'string', description: 'Opcional: clave del artículo. Si se omite se arma con formato y plaza, p. ej. PARABUS-GDL.' },
+  },
+  required: ['plaza', 'formato', 'tipo', 'caras', 'fecha_inicio', 'fecha_fin'],
+  additionalProperties: false,
+};
+
+const PROP_CIRCUITOS = {
+  type: 'array',
+  minItems: 1,
+  maxItems: MAX_CIRCUITOS_LOTE,
+  items: ITEM_CIRCUITO,
+  description: 'TODOS los circuitos en una sola llamada. Uno por combinación de plaza, formato y tipo, con las fechas completas (el sistema los parte por mes).',
+};
+
 const prepararCotizacion: HerramientaChat = {
   name: 'preparar_solicitud',
   description:
@@ -750,6 +790,13 @@ const prepararCotizacion: HerramientaChat = {
         type: 'array',
         items: { type: 'integer' },
         description: 'Opcional: ids de usuarios_asignables a agregar. El usuario actual se asigna siempre.',
+      },
+      circuitos: {
+        ...PROP_CIRCUITOS,
+        minItems: 0,
+        description:
+          'Opcional pero RECOMENDADO cuando ya acordaste un plan con el usuario: todos los circuitos, para que la cotización se abra ya con ' +
+          'ellos agregados. Uno por combinación de plaza, formato y tipo, con las fechas completas (el sistema los parte por mes).',
       },
     },
     required: ['cliente_id', 'nombre_campania', 'fecha_inicio', 'descripcion', 'notas'],
@@ -804,15 +851,29 @@ const prepararCotizacion: HerramientaChat = {
       throw new ErrorDeUso(`No puedes asignar a los usuarios ${desconocidos.join(', ')}: no están en tu equipo. Usa usuarios_asignables.`);
     }
 
-    const datos: PrefillSolicitud = { cliente, asignados, nombreCampania: nombre, descripcion, notas, yearInicio, yearFin, mesInicio, mesFin };
+    // Circuitos del plan (opcional): validados y partidos por mes, dentro de los meses de la campaña.
+    let lote: LoteArmado | undefined;
+    if (Array.isArray(args.circuitos) && args.circuitos.length) {
+      const pad = (x: number) => String(x).padStart(2, '0');
+      lote = await armarCircuitos(usuario, args.circuitos, {
+        desde: `${yearInicio}-${pad(mesInicio)}-01`,
+        hasta: `${yearFin}-${pad(mesFin)}-${pad(new Date(Date.UTC(yearFin, mesFin, 0)).getUTCDate())}`,
+      });
+    }
+
+    const datos: PrefillSolicitud = { cliente, asignados, nombreCampania: nombre, descripcion, notas, yearInicio, yearFin, mesInicio, mesFin, circuitos: lote?.ordenes };
     ponerAccion(ctx, { tipo: 'prefill_solicitud', datos });
 
     const mesTxt = (m: number, a: number) => `${MESES_TXT[m - 1]} ${a}`;
     return {
       listo: true,
-      instruccion:
-        'Dile al usuario que dé clic en el botón "Abrir cotización prellenada" que aparece debajo de tu respuesta. El formulario se abre en ' +
-        'el paso de circuitos; ahí debe agregar al menos un circuito y luego crear la cotización. Ofrécele ayuda con los circuitos.',
+      instruccion: lote
+        ? `Dile al usuario que dé clic en el botón "Abrir cotización prellenada" que aparece debajo de tu respuesta. El formulario se abre en el ` +
+          `paso de circuitos YA con los ${lote.ordenes.length} circuitos agregados: solo revisa y crea la cotización. Muéstrale el resumen por mes y ` +
+          'el total con las cifras de "plan". No le pidas capturar circuitos a mano.'
+        : 'Dile al usuario que dé clic en el botón "Abrir cotización prellenada" que aparece debajo de tu respuesta. El formulario se abre en ' +
+          'el paso de circuitos. Ofrécele que TÚ le agregas los circuitos (pregunta qué quiere o propón un plan); no le digas que los capture él.',
+      plan: lote?.resultado,
       resumen: {
         cliente: resumenCliente(cliente),
         campania: nombre,
@@ -847,7 +908,7 @@ const llenarCircuitoDemo: HerramientaChat = {
   description:
     'Llena el circuito en captura del formulario de cotización ABIERTO. Hace aparecer bajo tu respuesta un botón; al darle clic, el ' +
     'formulario pone el artículo, la plaza, el formato, el tipo, los NSE, las fechas, las caras, la bonificación y la tarifa. El usuario ' +
-    'revisa y da "Agregar". Aquí el artículo NO sale de un catálogo: se arma con la operación (RT renta, CT cortesía, IN intercambio, ' +
+    'revisa y da "Agregar". Es para UN solo circuito (o para corregir el que está en captura): para dos o más usa agregar_circuitos. Aquí el artículo NO sale de un catálogo: se arma con la operación (RT renta, CT cortesía, IN intercambio, ' +
     'IM impresión, ES ejecución especial) y una clave libre que lo describa, p. ej. "PARABUS-GDL". Plaza, formato, tipo y NSE deben ' +
     'existir en el inventario: consúltalos antes con opciones_inventario. Las fechas van dentro del periodo de la campaña.',
   inputSchema: {
@@ -1083,6 +1144,303 @@ const sugerirCircuitos: HerramientaChat = {
   },
 };
 
+// ---------------------------------------------------------------------------
+// Varios circuitos de una vez (demo): calcular_circuitos y agregar_circuitos
+// ---------------------------------------------------------------------------
+// Un circuito = plaza + formato + tipo con N caras. Si sus fechas abarcan varios meses,
+// aquí se parte en uno por mes (la tarifa es por cara por mes). Las cuentas las hace el
+// sistema: el modelo no suma ni multiplica.
+
+interface LoteArmado {
+  ordenes: OrdenCircuito[];
+  resultado: Fila;
+}
+
+const dosDigitos = (n: number) => String(n).padStart(2, '0');
+
+/** Parte un rango de fechas en tramos de un mes calendario. */
+function partirPorMes(ini: string, fin: string): { inicio: string; fin: string; anio: number; mes: number }[] {
+  const tramos: { inicio: string; fin: string; anio: number; mes: number }[] = [];
+  let a = Number(ini.slice(0, 4));
+  let m = Number(ini.slice(5, 7));
+  const aFin = Number(fin.slice(0, 4));
+  const mFin = Number(fin.slice(5, 7));
+  while (a < aFin || (a === aFin && m <= mFin)) {
+    const primero = `${a}-${dosDigitos(m)}-01`;
+    const ultimo = `${a}-${dosDigitos(m)}-${dosDigitos(new Date(Date.UTC(a, m, 0)).getUTCDate())}`;
+    tramos.push({ inicio: ini > primero ? ini : primero, fin: fin < ultimo ? fin : ultimo, anio: a, mes: m });
+    m++;
+    if (m > 12) { m = 1; a++; }
+  }
+  return tramos;
+}
+
+/** Coincidencia con un valor del inventario. Exacta primero: normalizar() confundiría 'C+' con 'C'. */
+function coincide(lista: unknown, v: string): string | undefined {
+  const ops = (Array.isArray(lista) ? lista : []).map(String);
+  const exacto = v.trim().toUpperCase();
+  return ops.find(x => x.trim().toUpperCase() === exacto) || ops.find(x => normalizar(x) === normalizar(v) && !/[+/]/.test(x + v));
+}
+
+/**
+ * Valida una lista de circuitos contra el inventario, la parte por mes y hace las cuentas.
+ * `rango` (AAAA-MM-DD) son los límites de la campaña cuando se conocen.
+ */
+async function armarCircuitos(usuario: UsuarioMcp, lista: unknown, rango?: { desde: string; hasta: string }): Promise<LoteArmado> {
+  const items = Array.isArray(lista) ? (lista as Fila[]) : [];
+  if (!items.length) throw new ErrorDeUso('Manda al menos un circuito en "circuitos".');
+  if (items.length > MAX_CIRCUITOS_LOTE) throw new ErrorDeUso(`Máximo ${MAX_CIRCUITOS_LOTE} circuitos por llamada.`);
+
+  const filtros = await filtrosInventario(usuario);
+  const opcionesPorPlaza = new Map<string, Fila>();
+  const ordenes: OrdenCircuito[] = [];
+  const renglones: Fila[] = [];
+  const avisos: string[] = [];
+  /** Caras pedidas por plaza+formato+tipo+mes, para comparar contra lo libre. */
+  const pedidas = new Map<string, { pedidas: number; libres: number; etiqueta: string }>();
+
+  for (const [i, it] of items.entries()) {
+    const n = `Circuito ${i + 1}`;
+    const op = String(it.operacion || 'RT').trim().toUpperCase();
+    if (!['RT', 'IN', 'ES'].includes(op)) throw new ErrorDeUso(`${n}: operacion debe ser RT, IN o ES (las cortesías se llenan una por una).`);
+
+    if (!texto(it.plaza, 80)) throw new ErrorDeUso(`${n}: falta la plaza.`);
+    const pl = await resolverPlaza(usuario, String(it.plaza));
+    const estado = pl.plaza === CDMX_AM ? 'Ciudad de México,Estado de México' : pl.plaza;
+    let opciones = opcionesPorPlaza.get(pl.plaza);
+    if (!opciones) {
+      opciones = (await apiGet<{ data: Fila }>(usuario, '/solicitudes/inventario-options', { estado: pl.estados.join(',') })).data || {};
+      opcionesPorPlaza.set(pl.plaza, opciones);
+    }
+
+    const formato = coincide(opciones.formatos, String(it.formato || '')) || coincide(filtros.formatos, String(it.formato || ''));
+    if (!formato) throw new ErrorDeUso(`${n}: no existe el formato "${it.formato}" en ${pl.plaza}. Formatos: ${(opciones.formatos || filtros.formatos || []).join(', ')}.`);
+    const tipo = it.tipo === 'Tradicional' || it.tipo === 'Digital' ? (it.tipo as 'Tradicional' | 'Digital') : undefined;
+    if (!tipo) throw new ErrorDeUso(`${n}: tipo debe ser Tradicional o Digital.`);
+
+    const nsePlaza: string[] = (Array.isArray(opciones.nse) ? opciones.nse : []).map(String);
+    const nsePedido = Array.isArray(it.nse) ? it.nse.map((x: unknown) => String(x).trim()).filter(Boolean).slice(0, 10) : [];
+    const todosNse = !nsePedido.length || nsePedido.some((x: string) => /^(todos|todas|all|cualquiera|cualquier|\*)$/i.test(x));
+    let nse = nsePlaza;
+    if (!todosNse) {
+      const hallados = nsePedido.map((x: string) => coincide(nsePlaza, x));
+      const malos = nsePedido.filter((_: string, k: number) => !hallados[k]);
+      if (malos.length) throw new ErrorDeUso(`${n}: NSE no disponible en ${pl.plaza}: ${malos.join(', ')}. Opciones: ${nsePlaza.join(', ')}.`);
+      nse = hallados as string[];
+    }
+
+    const caras = entero(it.caras, `${n}: caras`, 1, 100000) as number;
+    if (caras === undefined) throw new ErrorDeUso(`${n}: faltan las caras.`);
+    const bonificacion = entero(it.bonificacion, `${n}: bonificacion`, 0, 100000) ?? 0;
+    if (bonificacion > 0 && op !== 'RT') throw new ErrorDeUso(`${n}: solo los artículos de renta (RT) llevan bonificación.`);
+    if (bonificacion > caras) throw new ErrorDeUso(`${n}: la bonificación no puede ser mayor que las caras de renta.`);
+
+    const ini = fechaValida(it.fecha_inicio, `${n}: fecha_inicio`);
+    const fin = fechaValida(it.fecha_fin, `${n}: fecha_fin`);
+    if (!ini || !fin) throw new ErrorDeUso(`${n}: faltan fecha_inicio y fecha_fin (AAAA-MM-DD).`);
+    if (fin < ini) throw new ErrorDeUso(`${n}: la fecha de fin no puede ser anterior a la de inicio.`);
+    if (rango && (ini < rango.desde || fin > rango.hasta)) {
+      throw new ErrorDeUso(`${n}: las fechas ${ini} a ${fin} quedan fuera del periodo de la campaña (${rango.desde} a ${rango.hasta}).`);
+    }
+
+    // Inventario del formato en la plaza: de ahí sale la tarifa típica y lo que hay libre.
+    const mismoFormato = (c: Fila) => normalizar(String(c.mueble || '')) === normalizar(formato);
+    const conNse = (c: Fila) => todosNse || nse.includes(String(c.nivel_socioeconomico || ''));
+    const todas = (await consultarDisponibles(usuario, { estado, tipo })).filter(mismoFormato);
+    if (!todas.length) avisos.push(`${n}: no hay caras de ${formato} ${tipo} en ${pl.plaza} en el inventario.`);
+
+    let tarifa = it.tarifa_publica !== undefined && it.tarifa_publica !== null && it.tarifa_publica !== '' ? Number(it.tarifa_publica) : undefined;
+    if (tarifa !== undefined && (!Number.isFinite(tarifa) || tarifa < 0)) throw new ErrorDeUso(`${n}: tarifa_publica inválida.`);
+    let tarifaDeLista = false;
+    if (tarifa === undefined || tarifa === 0) {
+      tarifa = mediana(todas.filter(conNse).map(c => Number(c.tarifa_publica) || 0)) || mediana(todas.map(c => Number(c.tarifa_publica) || 0));
+      tarifaDeLista = true;
+      if (!tarifa) throw new ErrorDeUso(`${n}: no hay tarifa pública de ${formato} en ${pl.plaza}; pregúntale la tarifa al usuario.`);
+    }
+
+    let clave = claveArticulo(String(it.clave || ''));
+    if (clave.startsWith(`${op}-`)) clave = clave.slice(op.length + 1);
+    if (!clave) clave = `${claveArticulo(formato)}-${ABREV_PLAZA[normalizar(pl.plaza)] || claveArticulo(pl.plaza).slice(0, 12)}`;
+    if (/^DIG-\d+-[A-Z]+$/.test(clave) || clave.endsWith('-QR') || clave.split('-').some(x => x === 'UDC' || x === 'AICM')) {
+      throw new ErrorDeUso(`${n}: esa clave está reservada en el sistema; usa otra.`);
+    }
+    const articulo = `${op}-${clave}`;
+
+    for (const t of partirPorMes(ini, fin)) {
+      if (renglones.length >= MAX_RENGLONES_LOTE) throw new ErrorDeUso(`Son demasiados circuitos (más de ${MAX_RENGLONES_LOTE} al partir por mes). Divide la captura.`);
+      const mesTxt = `${MESES_TXT[t.mes - 1]} ${t.anio}`;
+      let libres: number | undefined;
+      if (tipo !== 'Digital' && todas.length) {
+        // Las digitales rotan anuncios: no compiten por espacio.
+        const delMes = await consultarDisponibles(usuario, { estado, tipo, fecha_inicio: t.inicio, fecha_fin: t.fin });
+        libres = delMes.filter(mismoFormato).filter(conNse).length;
+        const k = `${pl.plaza}|${formato}|${tipo}|${nse.join(',')}|${t.anio}-${t.mes}`;
+        const acum = pedidas.get(k) || { pedidas: 0, libres, etiqueta: `${formato} ${tipo} en ${pl.plaza}, ${mesTxt}` };
+        acum.pedidas += caras + bonificacion;
+        pedidas.set(k, acum);
+      }
+      const importe = Math.round(caras * tarifa * 100) / 100;
+      ordenes.push({
+        articulo,
+        plaza: pl.plaza,
+        formato,
+        tipo,
+        nse,
+        fechaInicio: t.inicio,
+        fechaFin: t.fin,
+        renta: caras,
+        bonificacion: op === 'RT' ? bonificacion : undefined,
+        tarifaPublica: tarifa,
+        descripcion: `${articulo} · ${mesTxt} · ${caras} caras`,
+      });
+      renglones.push({
+        mes: mesTxt,
+        articulo,
+        plaza: pl.plaza,
+        formato,
+        tipo,
+        nse: todosNse ? 'todos' : nse.join(', '),
+        fechas: `${t.inicio} a ${t.fin}`,
+        caras,
+        bonificacion: bonificacion || undefined,
+        tarifa_publica: tarifa,
+        tarifa_de_lista: tarifaDeLista || undefined,
+        importe,
+        caras_libres: libres,
+      });
+    }
+  }
+
+  for (const p of pedidas.values()) {
+    if (p.pedidas > p.libres) avisos.push(`Se piden ${p.pedidas} caras de ${p.etiqueta} y solo hay ${p.libres} libres. Dilo al usuario y propón bajar a ${p.libres} o completar con otro formato.`);
+  }
+
+  const porMes = new Map<string, { mes: string; caras: number; bonificadas: number; importe: number }>();
+  for (const r of renglones) {
+    const m = porMes.get(r.mes) || { mes: r.mes, caras: 0, bonificadas: 0, importe: 0 };
+    m.caras += r.caras;
+    m.bonificadas += r.bonificacion || 0;
+    m.importe = Math.round((m.importe + r.importe) * 100) / 100;
+    porMes.set(r.mes, m);
+  }
+  const total = Math.round(renglones.reduce((s, r) => s + r.importe, 0) * 100) / 100;
+
+  return {
+    ordenes,
+    resultado: {
+      circuitos: renglones,
+      por_mes: [...porMes.values()],
+      total_circuitos: renglones.length,
+      importe_total: total,
+      avisos: avisos.length ? avisos : undefined,
+      nota:
+        'Estas cifras las calculó el sistema: úsalas tal cual, no las recalcules. "caras" son por mes; la tarifa es por cara por mes. ' +
+        'La disponibilidad es una foto del momento.',
+    },
+  };
+}
+
+const conPresupuesto = (resultado: Fila, presupuestoArg: unknown): Fila => {
+  if (presupuestoArg === undefined || presupuestoArg === null || presupuestoArg === '') return resultado;
+  const presupuesto = Number(presupuestoArg);
+  if (!Number.isFinite(presupuesto) || presupuesto < 0) throw new ErrorDeUso('presupuesto inválido.');
+  const diferencia = Math.round((presupuesto - resultado.importe_total) * 100) / 100;
+  return {
+    ...resultado,
+    presupuesto: {
+      monto: presupuesto,
+      usado_pct: presupuesto > 0 ? Math.round((resultado.importe_total / presupuesto) * 1000) / 10 : undefined,
+      diferencia,
+      estado: diferencia < 0 ? 'EXCEDE el presupuesto: baja caras y vuelve a calcular' : diferencia === 0 ? 'exacto' : 'sobra presupuesto',
+    },
+  };
+};
+
+const calcularCircuitos: HerramientaChat = {
+  name: 'calcular_circuitos',
+  description:
+    'Hace las cuentas de un plan de circuitos SIN tocar el formulario: valida plaza, formato, tipo y NSE contra el inventario, parte cada ' +
+    'circuito por mes, pone la tarifa pública típica si no das una, revisa cuántas caras hay libres y devuelve importe por circuito, por ' +
+    'mes y total (y contra el presupuesto si lo das). Úsala SIEMPRE antes de presentar una opción o un plan con montos: nunca multipliques ' +
+    'ni sumes de cabeza. Si el total no se acerca a lo que quiere el usuario, ajusta las caras y vuelve a llamarla.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      circuitos: PROP_CIRCUITOS,
+      presupuesto: { type: 'number', minimum: 0, description: 'Opcional: presupuesto total del cliente.' },
+    },
+    required: ['circuitos'],
+    additionalProperties: false,
+  },
+  async ejecutar(args, { usuario }) {
+    const { resultado } = await armarCircuitos(usuario, args.circuitos);
+    return conPresupuesto(resultado, args.presupuesto);
+  },
+};
+
+const agregarCircuitos: HerramientaChat = {
+  name: 'agregar_circuitos',
+  description:
+    'Agrega VARIOS circuitos de una vez a la cotización ABIERTA. Hace aparecer bajo tu respuesta UN solo botón ("Agregar N circuitos"); al ' +
+    'darle clic, el formulario agrega todos a la lista, ya con artículo, plaza, formato, tipo, NSE, fechas, caras y tarifa. Manda TODOS ' +
+    'los circuitos en una sola llamada (todos los formatos y todos los meses): no la llames una vez por circuito ni por mes. Devuelve ' +
+    'los importes calculados por el sistema. Si el formulario aún no está abierto, manda los circuitos en preparar_solicitud.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      circuitos: PROP_CIRCUITOS,
+      presupuesto: { type: 'number', minimum: 0, description: 'Opcional: presupuesto total del cliente.' },
+    },
+    required: ['circuitos'],
+    additionalProperties: false,
+  },
+  async ejecutar(args, ctx) {
+    if (!ctx.formularioAbierto) {
+      throw new ErrorDeUso(
+        'El usuario no tiene abierto el formulario de cotización. Si aún no la preparas, llama preparar_solicitud incluyendo "circuitos" ' +
+        'para que se abra ya con todos. Si ya le diste el botón para abrirla, pídele que lo abra y te avise.',
+      );
+    }
+    const { ordenes, resultado } = await armarCircuitos(ctx.usuario, args.circuitos);
+    // Si en esta misma respuesta ya había un lote, se juntan en un solo botón.
+    const previo = ctx.acciones.find(a => a.tipo === 'agregar_circuitos');
+    const todos = previo && previo.tipo === 'agregar_circuitos' ? [...previo.datos.circuitos, ...ordenes] : ordenes;
+    const total = Math.round(todos.reduce((s, o) => s + (o.renta || 0) * (o.tarifaPublica || 0), 0) * 100) / 100;
+    ponerAccion(ctx, {
+      tipo: 'agregar_circuitos',
+      datos: { circuitos: todos, total, descripcion: `${todos.reduce((s, o) => s + (o.renta || 0), 0)} caras-mes · $${total.toLocaleString('es-MX')}` },
+    });
+    return {
+      listo: true,
+      instruccion:
+        `Dile que dé clic en el botón "Agregar ${todos.length} circuitos al formulario" que aparece debajo de tu respuesta: se agregan TODOS de una ` +
+        'vez a la lista (no uno por uno) y él solo revisa. Muéstrale el resumen por mes y el total con estas cifras. No le pidas capturar nada a mano.',
+      ...conPresupuesto(resultado, args.presupuesto),
+    };
+  },
+};
+
+/**
+ * llenar_circuito llena el ÚNICO circuito en captura: si el modelo la pide varias veces en
+ * la misma respuesta (se ejecutan en paralelo), solo pasa la primera y las demás le dicen
+ * que use agregar_circuitos. Antes ganaba la última en silencio y se perdían las otras.
+ */
+const unoPorRespuesta = (h: HerramientaChat): HerramientaChat => ({
+  ...h,
+  async ejecutar(args, ctx) {
+    if (ctx.circuitoEnCurso) {
+      throw new ErrorDeUso('llenar_circuito solo llena UN circuito por respuesta. Para varios circuitos usa agregar_circuitos con todos en una sola llamada.');
+    }
+    ctx.circuitoEnCurso = true;
+    try {
+      return await h.ejecutar(args, ctx);
+    } catch (e) {
+      ctx.circuitoEnCurso = false;
+      throw e;
+    }
+  },
+});
+
 export const herramientasSolicitud: HerramientaChat[] = PERIODOS_LIBRES
-  ? [buscarCliente, usuariosAsignables, opcionesInventario, sugerirCircuitos, prepararCotizacion, llenarCircuitoDemo]
+  ? [buscarCliente, usuariosAsignables, opcionesInventario, sugerirCircuitos, calcularCircuitos, prepararCotizacion, agregarCircuitos, unoPorRespuesta(llenarCircuitoDemo)]
   : [buscarCliente, usuariosAsignables, buscarArticulo, evaluarCircuito, prepararSolicitud, opcionesInventario, llenarCircuito];

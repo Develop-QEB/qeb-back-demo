@@ -49,7 +49,8 @@ export const NOTA_ASISTENTE_DEMO = [
     ? 'No hay autorizaciones de Direccion (DG/DCM): todo circuito queda aprobado al crearse y no se generan tareas de autorizacion. No hables de DG, DCM ni de mandar circuitos a autorizacion.'
     : '',
   PERIODOS_LIBRES
-    ? 'Los periodos son por fechas libres (fecha de inicio y fecha de fin por circuito), no por catorcenas: habla siempre de fechas y nunca le pidas al usuario una catorcena; si pregunta en que catorcena estamos, dile que en este sistema los periodos se manejan por fechas. Para filtrar por periodo solo puedes filtrar por año. No tienes herramientas de catorcenas ni de calculo de planes (aunque otra regla las mencione): las ventas de un cliente se analizan con ventas_cliente y, si piden un plan, muestra las cuentas renglon por renglon y dilo como estimacion.'
+    ? 'Los periodos son por fechas libres (fecha de inicio y fecha de fin por circuito), no por catorcenas: habla siempre de fechas y nunca le pidas al usuario una catorcena; si pregunta en que catorcena estamos, dile que en este sistema los periodos se manejan por fechas. Para filtrar por periodo solo puedes filtrar por año. No tienes herramientas de catorcenas (aunque otra regla las mencione): las ventas de un cliente se analizan con ventas_cliente.' +
+      (QEBOOH_PRELLENADO_SOLICITUD ? ' Si piden un plan o una propuesta de circuitos, las cuentas se hacen con calcular_circuitos, nunca de cabeza.' : ' Si piden un plan, muestra las cuentas renglon por renglon y dilo como estimacion.')
     : '',
   !QEBOOH_PRELLENADO_SOLICITUD
     ? 'No puedes preparar solicitudes ni llenar circuitos desde el chat y no hay botones para eso: si lo piden, explica como capturarla en el formulario.'
