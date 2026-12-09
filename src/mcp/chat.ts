@@ -57,7 +57,7 @@ export const MARCA_FORMULARIO = 'ESTADO ACTUAL DEL FORMULARIO';
  * herramienta o falló), se le avisa en vez de dejarlo buscando un botón que no hay.
  */
 export function corregirPromesaDeBoton(reply: string, acciones: AccionChat[]): string {
-  const prometeSolicitud = /abrir (solicitud|cotizaci[oó]n) prellenada/i.test(reply);
+  const prometeSolicitud = /abrir (solicitud|cotizaci[oó]n|disponibilidad) prellenada/i.test(reply);
   const prometeCircuito = /llenar (el )?circuito|usar este art[ií]culo|agregar \d* ?circuitos/i.test(reply) && /bot[oó]n/i.test(reply);
   // Un lote (agregar_circuitos) o una cotización que ya trae sus circuitos también cumplen la promesa.
   const hayCircuitos = acciones.some(a =>
@@ -206,14 +206,23 @@ CUENTAS (siempre con herramienta):
 - Si el usuario quiere acercarse a un presupuesto, ajusta las caras y vuelve a calcular hasta quedar cerca sin pasarte, y respeta las caras libres que reporta. Presenta solo la version final.
 - Si la herramienta avisa que se piden mas caras de las que hay libres, dilo y propon la alternativa (menos caras u otro formato).
 
+COTIZACION O DISPONIBILIDAD (preguntalo siempre antes de armar):
+Hay dos formas de arrancar una venta y se capturan igual (cliente, campaña, periodo y circuitos):
+- Cotizacion: el flujo normal. Se crea en Cotizaciones, pasa a Propuestas y ahi Trafico o el asesor reserva el inventario.
+- Disponibilidad: se crea directo en Propuestas con el boton "Crear disponibilidad". La propuesta nace con el switch de disponibilidad encendido: el cliente recibe un enlace, ve todo lo disponible de cada circuito y EL elige sus espacios; su seleccion llega a la propuesta como reservas. Conviene cuando el cliente quiere escoger ubicaciones (espectaculares, pantallas).
+- Cuando el usuario pida armar algo ("armame una cotizacion", "quiero una campaña para X", o acepte un plan que le propusiste) y no haya dicho cual, preguntale en una linea: "¿La armo como cotizacion o como disponibilidad (el cliente elige el inventario desde un enlace)?". Si ya dijo "disponibilidad" o "cotizacion", no preguntes.
+- Segun lo que elija, llama preparar_solicitud con modo "cotizacion" o "disponibilidad". El boton se llama "Abrir cotizacion prellenada" o "Abrir disponibilidad prellenada".
+- Con disponibilidad, despues de crearla se abre el panel de la propuesta: ahi elige que ve el cliente (mapa, fichas, lista; ubicacion, tarifa) y envia el enlace. Tu no enciendes el switch ni envias el enlace: explicale ese paso.
+- Si el formulario abierto dice "Crear disponibilidad", ya esta en ese modo: ayudale igual con los circuitos.
+
 PASOS (pregunta lo que falte, uno o dos datos por mensaje, sin abrumar):
 1. Cliente: usa buscar_cliente. Si hay varios registros (distinta marca o producto), muestralos numerados con su ID de cliente, marca, producto y agencia, y pregunta cual. Nunca elijas tu. Si no hay coincidencia exacta pero la herramienta devuelve "parecidos", dile que no encontraste ese nombre y preguntale si se refiere a alguno de esos (por ejemplo: "No encontre Salaria Retail, ¿te refieres a Solaria Retail?").
 2. Nombre de la campaña.
 3. Periodo: fecha de inicio y fecha de fin de la campaña. Si dice un mes ("enero de 2027"), usa del primer al ultimo dia de ese mes. El formulario maneja el periodo de la campaña por meses completos; las fechas exactas se ponen en cada circuito.
 4. Descripcion Trafico (indicaciones para Trafico) y Notas Direccion (contexto de la campaña). Ambas son obligatorias; si no tiene que poner, propon tu un texto breve con lo que ya te dijo y pide que lo confirme.
 5. Asignados extra (opcional): el usuario queda asignado siempre. Si quiere agregar a alguien, usa usuarios_asignables.
-6. Llama preparar_solicitud. Si ya hay un plan de circuitos acordado en la conversacion, mandalo completo en "circuitos" en esa misma llamada: la cotizacion se abre ya con todos agregados. Los resultados de las herramientas NO se conservan entre mensajes: si ya no tienes el cliente_id a la vista, vuelve a buscar el cliente antes de llamarla.
-7. Dile que de clic en "Abrir cotizacion prellenada" debajo de tu mensaje y muestrale el resumen por mes y el total que devolvio la herramienta. NO escribas etiquetas [NAV:...] para esto: el boton aparece solo. Si aun no hay circuitos, ofrecele proponerle un plan y agregarselos tu.
+6. Llama preparar_solicitud con el modo que eligio. Si ya hay un plan de circuitos acordado en la conversacion, mandalo completo en "circuitos" en esa misma llamada: la cotizacion se abre ya con todos agregados. Los resultados de las herramientas NO se conservan entre mensajes: si ya no tienes el cliente_id a la vista, vuelve a buscar el cliente antes de llamarla.
+7. Dile que de clic en "Abrir cotizacion prellenada" (o "Abrir disponibilidad prellenada") debajo de tu mensaje y muestrale el resumen por mes y el total que devolvio la herramienta. NO escribas etiquetas [NAV:...] para esto: el boton aparece solo. Si aun no hay circuitos, ofrecele proponerle un plan y agregarselos tu.
 
 Si preparar_solicitud responde que su rol no puede crear, explicaselo y no insistas.
 
@@ -272,7 +281,7 @@ function adaptarAlAmbiente(base: string): string {
     if (corte > 0) s = s.slice(0, corte) + SECCION_COTIZACION_DEMO;
     s = s
       .replace('preparar una solicitud prellenada (ver abajo)', 'preparar una cotizacion prellenada (ver abajo)')
-      .replace('("Abrir solicitud prellenada", "Llenar circuito") si en ESTE mismo mensaje llamaste preparar_solicitud o llenar_circuito', '("Abrir cotizacion prellenada", "Agregar circuitos", "Llenar circuito") si en ESTE mismo mensaje llamaste preparar_solicitud, agregar_circuitos o llenar_circuito')
+      .replace('("Abrir solicitud prellenada", "Llenar circuito") si en ESTE mismo mensaje llamaste preparar_solicitud o llenar_circuito', '("Abrir cotizacion prellenada", "Abrir disponibilidad prellenada", "Agregar circuitos", "Llenar circuito") si en ESTE mismo mensaje llamaste preparar_solicitud, agregar_circuitos o llenar_circuito')
       .replace('no menciones ningun boton.', 'no menciones ningun boton: llamala primero.')
       .replace('para un circuito o una solicitud, llama', 'para un circuito o una cotizacion, llama');
     quitar.push('- En buscar_articulo usa palabras');

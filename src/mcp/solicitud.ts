@@ -36,6 +36,11 @@ export interface PrefillSolicitud {
   mesFin?: number;
   /** Demo: circuitos completos con los que se abre la cotización (ya agregados a la lista). */
   circuitos?: OrdenCircuito[];
+  /**
+   * Demo: 'disponibilidad' abre el mismo formulario desde Propuestas ("Crear disponibilidad"):
+   * la propuesta nace con el switch de disponibilidad encendido y el cliente elige el inventario.
+   */
+  modo?: 'cotizacion' | 'disponibilidad';
 }
 
 /**
@@ -781,6 +786,13 @@ const prepararCotizacion: HerramientaChat = {
     type: 'object',
     properties: {
       cliente_id: { type: 'integer', minimum: 1, description: 'cliente_id elegido de buscar_cliente.' },
+      modo: {
+        type: 'string',
+        enum: ['cotizacion', 'disponibilidad'],
+        description:
+          'Lo que eligió el usuario. "cotizacion" (por defecto): cotización normal, Tráfico reserva el inventario. "disponibilidad": se crea ' +
+          'desde Propuestas con el switch de disponibilidad encendido y el CLIENTE elige el inventario desde un enlace. Los datos son los mismos.',
+      },
       nombre_campania: { type: 'string', description: 'Nombre de la campaña.' },
       fecha_inicio: { type: 'string', description: 'Inicio de la campaña, AAAA-MM-DD.' },
       fecha_fin: { type: 'string', description: 'Fin de la campaña, AAAA-MM-DD. Si se omite, el mismo mes de inicio.' },
@@ -861,18 +873,26 @@ const prepararCotizacion: HerramientaChat = {
       });
     }
 
-    const datos: PrefillSolicitud = { cliente, asignados, nombreCampania: nombre, descripcion, notas, yearInicio, yearFin, mesInicio, mesFin, circuitos: lote?.ordenes };
+    const esDisp = args.modo === 'disponibilidad';
+    const datos: PrefillSolicitud = {
+      cliente, asignados, nombreCampania: nombre, descripcion, notas, yearInicio, yearFin, mesInicio, mesFin,
+      circuitos: lote?.ordenes, modo: esDisp ? 'disponibilidad' : 'cotizacion',
+    };
     ponerAccion(ctx, { tipo: 'prefill_solicitud', datos });
 
     const mesTxt = (m: number, a: number) => `${MESES_TXT[m - 1]} ${a}`;
     return {
       listo: true,
-      instruccion: lote
-        ? `Dile al usuario que dé clic en el botón "Abrir cotización prellenada" que aparece debajo de tu respuesta. El formulario se abre en el ` +
-          `paso de circuitos YA con los ${lote.ordenes.length} circuitos agregados: solo revisa y crea la cotización. Muéstrale el resumen por mes y ` +
-          'el total con las cifras de "plan". No le pidas capturar circuitos a mano.'
-        : 'Dile al usuario que dé clic en el botón "Abrir cotización prellenada" que aparece debajo de tu respuesta. El formulario se abre en ' +
-          'el paso de circuitos. Ofrécele que TÚ le agregas los circuitos (pregunta qué quiere o propón un plan); no le digas que los capture él.',
+      modo: datos.modo,
+      instruccion:
+        (esDisp
+          ? 'Dile al usuario que dé clic en el botón "Abrir disponibilidad prellenada" que aparece debajo de tu respuesta: lo lleva a Propuestas y abre ' +
+            '"Crear disponibilidad" en el paso de circuitos. Al crearla, la propuesta nace con el switch de disponibilidad encendido y se abre su ' +
+            'panel para enviarle el enlace al cliente, que es quien elige el inventario. '
+          : 'Dile al usuario que dé clic en el botón "Abrir cotización prellenada" que aparece debajo de tu respuesta. El formulario se abre en el paso de circuitos. ') +
+        (lote
+          ? `Ya van agregados los ${lote.ordenes.length} circuitos: solo revisa y la crea. Muéstrale el resumen por mes y el total con las cifras de "plan". No le pidas capturar circuitos a mano.`
+          : 'Ofrécele que TÚ le agregas los circuitos (pregunta qué quiere o propón un plan); no le digas que los capture él.'),
       plan: lote?.resultado,
       resumen: {
         cliente: resumenCliente(cliente),
