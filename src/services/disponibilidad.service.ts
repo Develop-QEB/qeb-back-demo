@@ -316,12 +316,25 @@ export async function folioPropuesta(propuestaId: number): Promise<number> {
   return cm?.id ?? propuestaId;
 }
 
+/** Estatus de campaña que ya no admiten cambios de inventario. */
+const CAMPANIA_NO_VIVA = ['inactiva', 'rechazada', 'cancelada', 'finalizada'];
+
 /**
- * Regresa la vista del cliente a "elegir" sin perder lo ya reservado: la
- * selección se reconstruye con las reservas actuales de la propuesta, así el
- * cliente ve lo que ya tiene marcado y solo completa (o cambia) lo que falta.
+ * Campaña viva de la propuesta (la que ya pasó a ventas y sigue en curso).
+ * Toda propuesta trae una fila en `campania` con estatus "inactiva" hasta el
+ * pase a ventas: esa no cuenta. Con campaña viva la disponibilidad sigue
+ * abierta para completar circuitos o atender circuitos nuevos.
  */
-export async function reabrirSeleccion(propuestaId: number): Promise<void> {
+export async function campaniaDePropuesta(propuestaId: number): Promise<{ id: number; nombre: string; status: string } | null> {
+  const cot = await prisma.cotizacion.findFirst({ where: { id_propuesta: propuestaId }, select: { id: true } });
+  if (!cot) return null;
+  const cm = await prisma.campania.findFirst({ where: { cotizacion_id: cot.id }, select: { id: true, nombre: true, status: true } });
+  if (!cm || CAMPANIA_NO_VIVA.includes((cm.status || '').trim().toLowerCase())) return null;
+  return { id: cm.id, nombre: cm.nombre, status: cm.status };
+}
+
+/** Selección del cliente = lo que ya está reservado en la propuesta. */
+async function seleccionDesdeReservas(propuestaId: number) {
   const reservas = await reservasPropuesta(propuestaId);
   const vistos = new Set<string>();
   const sel: { propuesta_id: number; solicitudCaras_id: number; inventario_id: number }[] = [];
@@ -332,6 +345,26 @@ export async function reabrirSeleccion(propuestaId: number): Promise<void> {
     vistos.add(k);
     sel.push({ propuesta_id: propuestaId, solicitudCaras_id: r.solicitudCaras_id, inventario_id: r.inventario_id });
   }
+  return sel;
+}
+
+/** Al encender el switch en una campaña: lo ya vendido aparece marcado al cliente. */
+export async function sembrarSeleccion(propuestaId: number): Promise<void> {
+  const sel = await seleccionDesdeReservas(propuestaId);
+  await prisma.$transaction([
+    prisma.propuesta_disponibilidad_sel.deleteMany({ where: { propuesta_id: propuestaId } }),
+    prisma.propuesta_disponibilidad_cant.deleteMany({ where: { propuesta_id: propuestaId } }),
+    ...(sel.length ? [prisma.propuesta_disponibilidad_sel.createMany({ data: sel, skipDuplicates: true })] : []),
+  ]);
+}
+
+/**
+ * Regresa la vista del cliente a "elegir" sin perder lo ya reservado: la
+ * selección se reconstruye con las reservas actuales de la propuesta, así el
+ * cliente ve lo que ya tiene marcado y solo completa (o cambia) lo que falta.
+ */
+export async function reabrirSeleccion(propuestaId: number): Promise<void> {
+  const sel = await seleccionDesdeReservas(propuestaId);
   await prisma.$transaction([
     prisma.propuesta_disponibilidad_sel.deleteMany({ where: { propuesta_id: propuestaId } }),
     // La cantidad que eligió el cliente ya quedó en el circuito; desde aquí manda el circuito.
@@ -386,13 +419,16 @@ export async function reservarPieza(opts: {
   excludeCaraIds: number[];
   espaciosUsados: Set<number>;
   tipoPeriodo: string | null | undefined;
+  /** En una campaña ya vendida lo que se agrega entra como vendido. */
+  vendido?: boolean;
 }): Promise<{ ok: true; reservaId: number } | { ok: false; motivo: string }> {
   const { cara, pieza, excludeCaraIds, espaciosUsados } = opts;
   const espacioId = pieza.espaciosLibres.find((e) => !espaciosUsados.has(e));
   if (!espacioId) return { ok: false, motivo: 'Sin espacio libre en el periodo' };
   const esMensual = PERIODOS_LIBRES || opts.tipoPeriodo === 'mensual';
   const calendario = await resolverCalendarioReserva(prisma, cara.inicio_periodo, cara.fin_periodo, esMensual);
-  const estatus = esCaraBonificada(cara) ? 'Bonificado' : 'Reservado';
+  const bonif = esCaraBonificada(cara);
+  const estatus = opts.vendido ? (bonif ? 'Vendido bonificado' : 'Vendido') : (bonif ? 'Bonificado' : 'Reservado');
   const r = await createReservaConLock({
     inventario_id: espacioId,
     calendario_id: calendario.id,
