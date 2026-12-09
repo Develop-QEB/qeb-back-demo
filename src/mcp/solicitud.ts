@@ -790,8 +790,10 @@ const prepararCotizacion: HerramientaChat = {
         type: 'string',
         enum: ['cotizacion', 'disponibilidad'],
         description:
-          'Lo que eligió el usuario. "cotizacion" (por defecto): cotización normal, Tráfico reserva el inventario. "disponibilidad": se crea ' +
-          'desde Propuestas con el switch de disponibilidad encendido y el CLIENTE elige el inventario desde un enlace. Los datos son los mismos.',
+          'OBLIGATORIO y lo decide el USUARIO, no tú: solo mándalo si en la conversación el usuario dijo textualmente "cotización" o ' +
+          '"disponibilidad" como respuesta a qué quiere armar. Si no lo ha dicho, NO llames esta herramienta: pregúntale primero ' +
+          '"¿La armo como cotización o como disponibilidad?". "cotizacion": cotización normal, se reserva el inventario en Propuestas. ' +
+          '"disponibilidad": se crea desde Propuestas con el switch de disponibilidad encendido y el CLIENTE elige el inventario desde un enlace.',
       },
       nombre_campania: { type: 'string', description: 'Nombre de la campaña.' },
       fecha_inicio: { type: 'string', description: 'Inicio de la campaña, AAAA-MM-DD.' },
@@ -811,12 +813,18 @@ const prepararCotizacion: HerramientaChat = {
           'ellos agregados. Uno por combinación de plaza, formato y tipo, con las fechas completas (el sistema los parte por mes).',
       },
     },
-    required: ['cliente_id', 'nombre_campania', 'fecha_inicio', 'descripcion', 'notas'],
+    required: ['modo', 'cliente_id', 'nombre_campania', 'fecha_inicio', 'descripcion', 'notas'],
     additionalProperties: false,
   },
   async ejecutar(args, ctx) {
     const { usuario } = ctx;
     exigirPermisoCrear(usuario);
+    if (args.modo !== 'cotizacion' && args.modo !== 'disponibilidad') {
+      throw new ErrorDeUso(
+        'Falta "modo". Pregúntale al usuario: "¿La armo como cotización o como disponibilidad (el cliente elige el inventario desde un enlace)?" ' +
+        'y vuelve a llamar cuando responda. No elijas tú.',
+      );
+    }
 
     const nombre = String(args.nombre_campania || '').trim();
     const descripcion = String(args.descripcion || '').trim();
