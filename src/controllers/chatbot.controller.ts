@@ -3,7 +3,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { AuthRequest } from '../types';
 import prisma from '../utils/prisma';
 import { emitToChatbotAdmin, getIO, SOCKET_EVENTS } from '../config/socket';
-import { chatbotToolsHabilitado, chatbotToolsModelo, corregirPromesaDeBoton, limpiarFormato, ejecutarHerramienta, nuevoContexto, toolsParaClaude, SECCION_CONSULTAS, MARCA_FORMULARIO, type AccionChat } from '../mcp/chat';
+import { chatbotToolsHabilitado, chatbotToolsModelo, corregirPromesaDeBoton, limpiarFormato, planSinCalcular, quitarNavDePlan, AVISO_CUENTAS, ejecutarHerramienta, nuevoContexto, toolsParaClaude, SECCION_CONSULTAS, MARCA_FORMULARIO, type AccionChat } from '../mcp/chat';
 
 const BASE_SYSTEM_PROMPT = `Eres QEBooh, el asistente virtual de QEB (Quality Equipment Billboard), una plataforma de gestion de publicidad exterior (OOH - Out of Home).
 
@@ -1482,6 +1482,8 @@ export class ChatbotController {
       content: m.content,
     }));
 
+    let cuentasCorregidas = false;
+    let forzarCalculo = false;
     for (let vuelta = 1; vuelta <= MAX_VUELTAS; vuelta++) {
       const response = await client.messages.create({
         model: chatbotToolsModelo('claude-haiku-4-5-20251001'),
@@ -1490,7 +1492,10 @@ export class ChatbotController {
         system,
         tools,
         // En la última vuelta se le impide pedir más herramientas: debe responder.
-        ...(vuelta === MAX_VUELTAS ? { tool_choice: { type: 'none' as const } } : {}),
+        ...(vuelta === MAX_VUELTAS
+          ? { tool_choice: { type: 'none' as const } }
+          // Tras el aviso de cuentas, la siguiente vuelta TIENE que pasar por la calculadora.
+          : forzarCalculo ? { tool_choice: { type: 'tool' as const, name: 'calcular_circuitos' } } : {}),
         messages: convo,
       });
 
@@ -1501,13 +1506,22 @@ export class ChatbotController {
           .map(b => b.text)
           .join('\n')
           .trim();
+        // Demo: un plan con montos que no salieron de calcular_circuitos se regresa UNA vez a calcular.
+        if (!cuentasCorregidas && vuelta < MAX_VUELTAS - 1 && response.stop_reason !== 'max_tokens' && planSinCalcular(reply, ctx)) {
+          cuentasCorregidas = true;
+          forzarCalculo = true;
+          console.log(`[QEBooh] usuario=${usuario.id} plan sin calcular: se regresa a calcular_circuitos`);
+          convo.push({ role: 'assistant', content: reply }, { role: 'user', content: AVISO_CUENTAS });
+          continue;
+        }
         // Si aun así se topó con el límite, se avisa en vez de dejar la respuesta trunca sin explicación.
         const cortada = response.stop_reason === 'max_tokens'
           ? '\n\n(La respuesta se cortó por su longitud. Escribe "continúa" para ver el resto.)'
           : '';
-        return { reply: corregirPromesaDeBoton(limpiarFormato(reply), ctx.acciones) + cortada, acciones: ctx.acciones };
+        return { reply: corregirPromesaDeBoton(quitarNavDePlan(limpiarFormato(reply), ctx), ctx.acciones) + cortada, acciones: ctx.acciones };
       }
 
+      forzarCalculo = false;
       convo.push({ role: 'assistant', content: response.content });
       // Todas las herramientas pedidas en esta vuelta se ejecutan en paralelo y sus
       // resultados se devuelven juntos en un solo mensaje.

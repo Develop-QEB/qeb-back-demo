@@ -86,6 +86,8 @@ export interface ContextoChat {
   formularioAbierto: boolean;
   /** Ya hay un llenar_circuito corriendo en esta respuesta (las herramientas se ejecutan en paralelo). */
   circuitoEnCurso?: boolean;
+  /** Herramientas que respondieron bien en esta respuesta (para las redes de seguridad del chat). */
+  usadas?: string[];
 }
 
 /** Deja una sola acción de cada tipo por respuesta: gana la última. */

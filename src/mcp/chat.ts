@@ -1,6 +1,7 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import { herramientas } from './tools';
 import { herramientasSolicitud, type AccionChat, type ContextoChat } from './solicitud';
+export type { ContextoChat } from './solicitud';
 import type { UsuarioMcp } from './auth';
 import { QEBOOH_PRELLENADO_SOLICITUD, NOTA_ASISTENTE_DEMO, PERIODOS_LIBRES } from '../config/demo';
 
@@ -69,6 +70,39 @@ export function corregirPromesaDeBoton(reply: string, acciones: AccionChat[]): s
   return `${reply}\n\n(Aviso: no se pudo preparar el botón en este mensaje. Pídemelo de nuevo, por ejemplo: "llénalo en el formulario".)`;
 }
 
+const HERRAMIENTAS_DE_CUENTAS = ['calcular_circuitos', 'agregar_circuitos', 'preparar_solicitud'];
+const HERRAMIENTAS_DE_PLAN = [...HERRAMIENTAS_DE_CUENTAS, 'sugerir_circuitos', 'disponibilidad_inventario', 'opciones_inventario', 'llenar_circuito'];
+
+/**
+ * Demo: ¿la respuesta presenta un plan u opciones con montos que NO salieron de
+ * calcular_circuitos en este turno? El modelo (sobre todo el económico) a veces escribe
+ * totales "aprox." de cabeza y luego no cuadran. Si pasa, el controlador le devuelve
+ * AVISO_CUENTAS una sola vez para que calcule y reescriba.
+ */
+export function planSinCalcular(reply: string, ctx: ContextoChat): boolean {
+  if (!PERIODOS_LIBRES || !QEBOOH_PRELLENADO_SOLICITUD || ctx.formularioAbierto) return false;
+  if ((ctx.usadas || []).some(h => HERRAMIENTAS_DE_CUENTAS.includes(h))) return false;
+  // Montos con signo de pesos o escritos como "342,000 pesos", "900k", "1 millon".
+  return /\$\s?\d|\d[\d,.]*\s*(pesos|mxn|k\b|mil\b|mill[oó]n)/i.test(reply)
+    && /(opci[oó]n|plan|inversi[oó]n)/i.test(reply)
+    && /(caras?|parabus(es)?|espectacular(es)?|pantallas?)/i.test(reply);
+}
+
+export const AVISO_CUENTAS =
+  '(Aviso automático del sistema, no lo escribió el usuario y no se le menciona.) Tu respuesta trae montos de un plan u opciones que no pasaste ' +
+  'por calcular_circuitos en este mensaje. Llama calcular_circuitos para cada opción (con el presupuesto si lo hay; si pides más caras de las ' +
+  'libres, ajusta y vuelve a calcular) y reescribe tu respuesta COMPLETA usando solo las cifras que devuelva. Aprovecha el presupuesto: no ' +
+  'propongas un plan que use menos de la mitad si hay inventario libre para acercarse. Si en tu respuesta ofreces armarla, ofrece ' +
+  '"como cotización o como disponibilidad". Sin etiquetas [NAV:...].';
+
+/** Demo: en el flujo de planes y cotizaciones los [NAV:...] sobran (salía "Ir a Propuestas" en cada mensaje). */
+export function quitarNavDePlan(reply: string, ctx: ContextoChat): string {
+  if (!PERIODOS_LIBRES || !QEBOOH_PRELLENADO_SOLICITUD) return reply;
+  const enFlujo = ctx.acciones.length > 0 || (ctx.usadas || []).some(h => HERRAMIENTAS_DE_PLAN.includes(h))
+    || /cotizaci[oó]n o (como )?disponibilidad/i.test(reply);
+  return enFlujo ? reply.replace(/[ \t]*\[NAV:[^\]]*\][ \t]*/g, '').replace(/\n{3,}/g, '\n\n').trim() : reply;
+}
+
 /**
  * El chat de QEBooh muestra texto plano: no interpreta markdown. El prompt lo prohíbe, pero
  * en respuestas largas (análisis, planes) el modelo lo usa igual y el usuario ve asteriscos
@@ -103,6 +137,7 @@ export async function ejecutarHerramienta(
   try {
     const datos = await h.correr(args && typeof args === 'object' ? (args as Record<string, unknown>) : {}, ctx);
     console.log(`[QEBooh] usuario=${ctx.usuario.id} herramienta=${nombre} ok ${Date.now() - t0}ms`);
+    (ctx.usadas ||= []).push(nombre);
     return { texto: JSON.stringify(datos), error: false };
   } catch (e) {
     const mensaje = (e as Error).message || 'Error al consultar QEB';
