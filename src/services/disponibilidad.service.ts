@@ -13,6 +13,7 @@
  * (vendido / bloqueado) en el periodo del circuito. Las reservas tentativas de
  * otras propuestas NO quitan disponibilidad (multirreserva), igual que hoy.
  */
+import { parseZona, dentroDeZona } from '../utils/zonaMapa';
 import crypto from 'crypto';
 import prisma from '../utils/prisma';
 import {
@@ -50,6 +51,8 @@ export interface PiezaDisponible {
   entre_calle_1: string | null;
   entre_calle_2: string | null;
   espaciosLibres: number[]; // espacio_inventario.id libres en el periodo
+  /** El circuito tiene zona por mapa y la pieza quedó fuera (se conserva porque ya estaba elegida/reservada). */
+  fuera_zona?: boolean;
 }
 
 export const PIEZAS_VALIDAS = ['mapa', 'fichas', 'lista'] as const;
@@ -130,7 +133,8 @@ async function candidatosCara(cara: CaraRow) {
   if (esAM && estados.length === 2) AND.push({ OR: [{ plaza: null }, { plaza: { not: 'TOLUCA' } }] });
 
   // Ciudades: igual que el buscador de reservas, con más de 3 se toma solo el estado.
-  const ciudades = splitCsv(cara.ciudad);
+  // Con zona por mapa los municipios no filtran: los sustituyen los pines.
+  const ciudades = parseZona(cara.zona_mapa) ? [] : splitCsv(cara.ciudad);
   if (ciudades.length > 0 && ciudades.length <= 3) {
     AND.push({ OR: [{ municipio: { in: ciudades } }, { plaza: { in: ciudades } }] });
   }
@@ -151,8 +155,16 @@ async function candidatosCara(cara: CaraRow) {
  * Lo disponible de un circuito en su periodo. `excludeCaraIds` = caras de la
  * misma propuesta (sus propias reservas no le quitan disponibilidad).
  */
-export async function disponiblesCara(cara: CaraRow, excludeCaraIds: number[]): Promise<PiezaDisponible[]> {
-  const cands = await candidatosCara(cara);
+export async function disponiblesCara(cara: CaraRow, excludeCaraIds: number[], conservar?: Set<number>): Promise<PiezaDisponible[]> {
+  // Zona por mapa: entra lo que cae en al menos un radio. Lo ya elegido o
+  // reservado que quedó fuera (cambiaron los pines) se conserva marcado.
+  const zona = parseZona(cara.zona_mapa);
+  const fuera = new Set<number>();
+  const cands = (await candidatosCara(cara)).filter((c) => {
+    if (dentroDeZona(c.latitud, c.longitud, zona)) return true;
+    if (conservar?.has(c.id)) { fuera.add(c.id); return true; }
+    return false;
+  });
   if (!cands.length) return [];
   const espacios = await prisma.espacio_inventario.findMany({
     where: { inventario_id: { in: cands.map((c) => c.id) } },
@@ -177,6 +189,7 @@ export async function disponiblesCara(cara: CaraRow, excludeCaraIds: number[]): 
       ...c,
       tarifa_publica: c.tarifa_publica != null ? Number(c.tarifa_publica) : null,
       espaciosLibres: libresPorInv.get(c.id) || [],
+      ...(fuera.has(c.id) ? { fuera_zona: true } : {}),
     }));
 }
 
@@ -223,9 +236,14 @@ export async function estadoCircuitos(propuestaId: number): Promise<EstadoCircui
     prisma.propuesta_disponibilidad_sel.findMany({ where: { propuesta_id: propuestaId } }),
     prisma.propuesta_disponibilidad_cant.findMany({ where: { propuesta_id: propuestaId } }),
   ]);
+  const reservadosPorCara = await inventariosReservadosPorCara(caras.map((c) => c.id));
   const out: EstadoCircuito[] = [];
   for (const cara of caras) {
-    const disponibles = await disponiblesCara(cara, carasIdsPropuesta);
+    const conservar = new Set<number>([
+      ...sels.filter((s) => s.solicitudCaras_id === cara.id).map((s) => s.inventario_id),
+      ...(reservadosPorCara.get(cara.id) || []),
+    ]);
+    const disponibles = await disponiblesCara(cara, carasIdsPropuesta, conservar);
     const cant = cants.find((c) => c.solicitudCaras_id === cara.id);
     const base = cantidadBaseCara(cara);
     out.push({
@@ -237,6 +255,26 @@ export async function estadoCircuitos(propuestaId: number): Promise<EstadoCircui
       disponibles,
       seleccion: sels.filter((s) => s.solicitudCaras_id === cara.id).map((s) => s.inventario_id),
     });
+  }
+  return out;
+}
+
+/** inventarios.id reservados (vivos) por circuito. */
+async function inventariosReservadosPorCara(caraIds: number[]): Promise<Map<number, number[]>> {
+  const out = new Map<number, number[]>();
+  if (!caraIds.length) return out;
+  const rows = await prisma.$queryRawUnsafe<Array<{ cara: number; inv: number | null }>>(
+    `SELECT r.solicitudCaras_id AS cara, COALESCE(ei.inventario_id, r.inventario_id) AS inv
+       FROM reservas r LEFT JOIN espacio_inventario ei ON ei.id = r.inventario_id
+      WHERE r.deleted_at IS NULL AND r.solicitudCaras_id IN (${caraIds.map(() => '?').join(',')})`,
+    ...caraIds,
+  );
+  for (const r of rows) {
+    if (r.inv == null) continue;
+    const k = Number(r.cara);
+    const arr = out.get(k) || [];
+    arr.push(Number(r.inv));
+    out.set(k, arr);
   }
   return out;
 }
@@ -253,24 +291,29 @@ export interface ReservaPanel {
   plaza: string | null;
   estatus: string;
   ocupado: boolean; // otra campaña se lo llevó en firme → hay que sustituir
+  fuera_zona: boolean; // cambiaron los pines del circuito y la pieza quedó fuera (no se libera sola)
 }
 
 export async function reservasPropuesta(propuestaId: number): Promise<ReservaPanel[]> {
   const caras = await prisma.solicitudCaras.findMany({
     where: { idquote: String(propuestaId) },
-    select: { id: true, inicio_periodo: true, fin_periodo: true },
+    select: { id: true, inicio_periodo: true, fin_periodo: true, zona_mapa: true },
   });
   if (!caras.length) return [];
+  const zonas = new Map(caras.map((c) => [c.id, parseZona(c.zona_mapa)]));
   const caraIds = caras.map((c) => c.id);
   const rows = await prisma.$queryRawUnsafe<Array<{
     reserva_id: number; solicitudCaras_id: number; espacio_id: number; inventario_id: number | null;
     codigo_unico: string | null; ubicacion: string | null; plaza: string | null; estatus: string;
+    latitud: number | null; longitud: number | null;
   }>>(
     `SELECT r.id AS reserva_id, r.solicitudCaras_id, r.inventario_id AS espacio_id,
             COALESCE(ei.inventario_id, i2.id) AS inventario_id,
             COALESCE(i.codigo_unico, i2.codigo_unico) AS codigo_unico,
             COALESCE(i.ubicacion, i2.ubicacion) AS ubicacion,
             COALESCE(i.plaza, i2.plaza) AS plaza,
+            COALESCE(i.latitud, i2.latitud) AS latitud,
+            COALESCE(i.longitud, i2.longitud) AS longitud,
             r.estatus
        FROM reservas r
        LEFT JOIN espacio_inventario ei ON ei.id = r.inventario_id
@@ -301,6 +344,7 @@ export async function reservasPropuesta(propuestaId: number): Promise<ReservaPan
       plaza: r.plaza,
       estatus: r.estatus,
       ocupado: esEstatusTentativo(r.estatus) && !!bloqueadosPorCara.get(Number(r.solicitudCaras_id))?.has(espacio),
+      fuera_zona: !dentroDeZona(r.latitud, r.longitud, zonas.get(Number(r.solicitudCaras_id)) ?? null),
     });
   }
   return out;
@@ -316,12 +360,25 @@ export async function folioPropuesta(propuestaId: number): Promise<number> {
   return cm?.id ?? propuestaId;
 }
 
+/** Estatus de campaña que ya no admiten cambios de inventario. */
+const CAMPANIA_NO_VIVA = ['inactiva', 'rechazada', 'cancelada', 'finalizada'];
+
 /**
- * Regresa la vista del cliente a "elegir" sin perder lo ya reservado: la
- * selección se reconstruye con las reservas actuales de la propuesta, así el
- * cliente ve lo que ya tiene marcado y solo completa (o cambia) lo que falta.
+ * Campaña viva de la propuesta (la que ya pasó a ventas y sigue en curso).
+ * Toda propuesta trae una fila en `campania` con estatus "inactiva" hasta el
+ * pase a ventas: esa no cuenta. Con campaña viva la disponibilidad sigue
+ * abierta para completar circuitos o atender circuitos nuevos.
  */
-export async function reabrirSeleccion(propuestaId: number): Promise<void> {
+export async function campaniaDePropuesta(propuestaId: number): Promise<{ id: number; nombre: string; status: string } | null> {
+  const cot = await prisma.cotizacion.findFirst({ where: { id_propuesta: propuestaId }, select: { id: true } });
+  if (!cot) return null;
+  const cm = await prisma.campania.findFirst({ where: { cotizacion_id: cot.id }, select: { id: true, nombre: true, status: true } });
+  if (!cm || CAMPANIA_NO_VIVA.includes((cm.status || '').trim().toLowerCase())) return null;
+  return { id: cm.id, nombre: cm.nombre, status: cm.status };
+}
+
+/** Selección del cliente = lo que ya está reservado en la propuesta. */
+async function seleccionDesdeReservas(propuestaId: number) {
   const reservas = await reservasPropuesta(propuestaId);
   const vistos = new Set<string>();
   const sel: { propuesta_id: number; solicitudCaras_id: number; inventario_id: number }[] = [];
@@ -332,6 +389,26 @@ export async function reabrirSeleccion(propuestaId: number): Promise<void> {
     vistos.add(k);
     sel.push({ propuesta_id: propuestaId, solicitudCaras_id: r.solicitudCaras_id, inventario_id: r.inventario_id });
   }
+  return sel;
+}
+
+/** Al encender el switch en una campaña: lo ya vendido aparece marcado al cliente. */
+export async function sembrarSeleccion(propuestaId: number): Promise<void> {
+  const sel = await seleccionDesdeReservas(propuestaId);
+  await prisma.$transaction([
+    prisma.propuesta_disponibilidad_sel.deleteMany({ where: { propuesta_id: propuestaId } }),
+    prisma.propuesta_disponibilidad_cant.deleteMany({ where: { propuesta_id: propuestaId } }),
+    ...(sel.length ? [prisma.propuesta_disponibilidad_sel.createMany({ data: sel, skipDuplicates: true })] : []),
+  ]);
+}
+
+/**
+ * Regresa la vista del cliente a "elegir" sin perder lo ya reservado: la
+ * selección se reconstruye con las reservas actuales de la propuesta, así el
+ * cliente ve lo que ya tiene marcado y solo completa (o cambia) lo que falta.
+ */
+export async function reabrirSeleccion(propuestaId: number): Promise<void> {
+  const sel = await seleccionDesdeReservas(propuestaId);
   await prisma.$transaction([
     prisma.propuesta_disponibilidad_sel.deleteMany({ where: { propuesta_id: propuestaId } }),
     // La cantidad que eligió el cliente ya quedó en el circuito; desde aquí manda el circuito.
@@ -386,13 +463,16 @@ export async function reservarPieza(opts: {
   excludeCaraIds: number[];
   espaciosUsados: Set<number>;
   tipoPeriodo: string | null | undefined;
+  /** En una campaña ya vendida lo que se agrega entra como vendido. */
+  vendido?: boolean;
 }): Promise<{ ok: true; reservaId: number } | { ok: false; motivo: string }> {
   const { cara, pieza, excludeCaraIds, espaciosUsados } = opts;
   const espacioId = pieza.espaciosLibres.find((e) => !espaciosUsados.has(e));
   if (!espacioId) return { ok: false, motivo: 'Sin espacio libre en el periodo' };
   const esMensual = PERIODOS_LIBRES || opts.tipoPeriodo === 'mensual';
   const calendario = await resolverCalendarioReserva(prisma, cara.inicio_periodo, cara.fin_periodo, esMensual);
-  const estatus = esCaraBonificada(cara) ? 'Bonificado' : 'Reservado';
+  const bonif = esCaraBonificada(cara);
+  const estatus = opts.vendido ? (bonif ? 'Vendido bonificado' : 'Vendido') : (bonif ? 'Bonificado' : 'Reservado');
   const r = await createReservaConLock({
     inventario_id: espacioId,
     calendario_id: calendario.id,

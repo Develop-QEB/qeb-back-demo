@@ -1,4 +1,5 @@
 import { APP_URL } from '../config/appUrl';
+import { normalizarZona } from '../utils/zonaMapa';
 import { Response } from 'express';
 import prisma from '../utils/prisma';
 import { AuthRequest } from '../types';
@@ -5007,6 +5008,7 @@ export class PropuestasController {
         grupo_rt_bf,
         hora_inicio: horaInicioRaw,
         hora_fin: horaFinRaw,
+        zona_mapa: zonaMapaRaw,
         aplicarAGrupo, // si true, propaga campos no-temporales a las demás caras con el mismo grupo_masivo_id
       } = req.body;
 
@@ -5192,6 +5194,7 @@ export class PropuestasController {
               cortesia: (articulo || '').toUpperCase().startsWith('CT') ? 1 : 0,
               hora_inicio: horaIniUp,
               hora_fin: horaFinUp,
+              zona_mapa: normalizarZona(zonaMapaRaw),
             },
           });
         });
@@ -5399,6 +5402,7 @@ export class PropuestasController {
         // todos los dias del rango. Feature "Horario inicio/fin - Digital".
         hora_inicio: horaInicioRaw,
         hora_fin: horaFinRaw,
+        zona_mapa: zonaMapaCreate,
         // Direcciones/autorización: cuando el circuito se agrega DURANTE la edición
         // de una propuesta (modal), el front manda deferAuth=true para que la cara
         // se persista (necesita id para reservas) PERO no se dispare la autorización
@@ -5572,6 +5576,7 @@ export class PropuestasController {
           // Horario solo para digital; en tradicional se guarda null (no aplica).
           hora_inicio: tipo === 'Digital' ? normalizaHoraHHMM(horaInicioRaw) : null,
           hora_fin: tipo === 'Digital' ? normalizaHoraHHMM(horaFinRaw) : null,
+          zona_mapa: normalizarZona(zonaMapaCreate) ?? null,
         },
       });
 
@@ -5923,6 +5928,7 @@ export class PropuestasController {
               cortesia: (data.articulo || '').toUpperCase().startsWith('CT') ? 1 : 0,
               hora_inicio: horaIniBk,
               hora_fin: horaFinBk,
+              zona_mapa: normalizarZona(data.zona_mapa),
             },
           });
 
