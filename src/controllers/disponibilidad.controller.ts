@@ -17,6 +17,7 @@
  *   POST   /chat                             mensaje del cliente
  *   POST   /enviar                           enviar selección → reservas en la propuesta
  */
+import { parseZona, dentroDeZona, normalizarZona } from '../utils/zonaMapa';
 import { Request, Response } from 'express';
 import prisma from '../utils/prisma';
 import { AuthRequest } from '../types';
@@ -78,6 +79,7 @@ function piezaParaCliente(p: PiezaDisponible, datos: Set<string>) {
     tarifa_publica: datos.has('tarifa') ? p.tarifa_publica : null,
     tipo_de_cara: datos.has('flujo_nse') ? p.tipo_de_cara : null,
     nivel_socioeconomico: datos.has('flujo_nse') ? p.nivel_socioeconomico : null,
+    fuera_zona: !!p.fuera_zona,
   };
 }
 
@@ -102,9 +104,14 @@ async function circuitoCliente(est: EstadoCircuito, todos: EstadoCircuito[], dat
   const dispIds = new Set(est.disponibles.map((p) => p.id));
   const vendidosIds = est.seleccion.filter((k) => !dispIds.has(k));
   const vendidos = await piezasPorId(vendidosIds);
+  const zona = parseZona(est.cara.zona_mapa);
   const items = [
     ...est.disponibles.filter((p) => !elegidoEnOtro.has(p.id)).map((p) => ({ ...piezaParaCliente(p, datos), vendido: false })),
-    ...vendidosIds.map((k) => vendidos.get(k)).filter(Boolean).map((p) => ({ ...piezaParaCliente(p as PiezaDisponible, datos), vendido: true })),
+    ...vendidosIds.map((k) => vendidos.get(k)).filter(Boolean).map((p) => ({
+      ...piezaParaCliente(p as PiezaDisponible, datos),
+      vendido: true,
+      fuera_zona: !dentroDeZona((p as PiezaDisponible).latitud, (p as PiezaDisponible).longitud, zona),
+    })),
   ];
   const maxCantidad = est.disponibles.filter((p) => !elegidoEnOtro.has(p.id)).length;
   return {
@@ -120,6 +127,8 @@ async function circuitoCliente(est: EstadoCircuito, todos: EstadoCircuito[], dat
     cantidad: est.cantidadObjetivo,
     max_cantidad: maxCantidad,
     seleccion: est.seleccion,
+    // Zona por mapa (pines y radios) para dibujarla en la vista del cliente.
+    zona,
     items,
   };
 }
@@ -166,6 +175,7 @@ export const disponibilidadController = {
           ciudad: (c.ciudad as string) || null,
           inicio_periodo: ini,
           fin_periodo: fin,
+          zona_mapa: normalizarZona(c.zona_mapa) ?? null,
         } as unknown as Parameters<typeof disponiblesCara>[0];
         const id = Number(c.id);
         const piezas = await disponiblesCara(cara, Number.isFinite(id) && id > 0 ? [id] : []);
@@ -208,6 +218,9 @@ export const disponibilidadController = {
           disponibles: e.disponibles.length,
           seleccionados: e.seleccion.length,
           reservados: reservas.filter((r) => r.solicitudCaras_id === e.cara.id).length,
+          zona: parseZona(e.cara.zona_mapa),
+          fuera_zona: reservas.filter((r) => r.solicitudCaras_id === e.cara.id && r.fuera_zona).length
+            + e.disponibles.filter((p) => p.fuera_zona && e.seleccion.includes(p.id) && !reservas.some((r) => r.solicitudCaras_id === e.cara.id && r.inventario_id === p.id)).length,
           reservas: reservas.filter((r) => r.solicitudCaras_id === e.cara.id),
         }));
       }
@@ -545,36 +558,9 @@ export const disponibilidadController = {
     }
   },
 
-  async publicCantidad(req: Request, res: Response): Promise<void> {
-    try {
-      const config = await getConfigPorToken(req.params.token);
-      if (!config?.activo) return err(res, 404, 'Este enlace ya no está disponible.');
-      if (config.estado === 'seleccion_recibida') return err(res, 409, 'Tu selección ya se envió.');
-      const id = config.propuesta_id;
-      const caraId = Number(req.body?.caraId);
-      const cantidad = Math.round(Number(req.body?.cantidad));
-      const est = await estadoCircuitos(id);
-      const c = est.find((e) => e.cara.id === caraId);
-      if (!c) return err(res, 404, 'Circuito no encontrado');
-      const elegidoEnOtro = new Set<number>();
-      est.forEach((o) => { if (o.cara.id !== caraId) o.seleccion.forEach((k) => elegidoEnOtro.add(k)); });
-      const max = c.disponibles.filter((p) => !elegidoEnOtro.has(p.id)).length;
-      const dispIds = new Set(c.disponibles.map((p) => p.id));
-      const vigentes = c.seleccion.filter((k) => dispIds.has(k)).length;
-      if (!Number.isFinite(cantidad) || cantidad < 1) return err(res, 400, 'La cantidad mínima es 1.');
-      if (cantidad > max) return err(res, 409, `Solo hay ${max} espacio(s) disponibles en este circuito.`);
-      if (cantidad < vigentes) return err(res, 409, `Tienes ${vigentes} elegidos. Quita uno para bajar la cantidad.`);
-      await prisma.propuesta_disponibilidad_cant.upsert({
-        where: { propuesta_id_solicitudCaras_id: { propuesta_id: id, solicitudCaras_id: caraId } },
-        create: { propuesta_id: id, solicitudCaras_id: caraId, cantidad_original: c.cantidadBase, cantidad_cliente: cantidad },
-        update: { cantidad_cliente: cantidad },
-      });
-      emitirCambio(id, null, 'cantidad');
-      res.json({ success: true });
-    } catch (e) {
-      console.error('[disponibilidad.publicCantidad]', e);
-      err(res, 500, 'No se pudo cambiar la cantidad');
-    }
+  /** La cantidad de caras la define la solicitud: el cliente la pide por el chat y el asesor ajusta el circuito. */
+  async publicCantidad(_req: Request, res: Response): Promise<void> {
+    err(res, 409, 'La cantidad la define tu asesor. Si quieres más o menos espacios, pídeselo por el chat.');
   },
 
   async publicChat(req: Request, res: Response): Promise<void> {

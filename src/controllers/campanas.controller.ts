@@ -1,4 +1,5 @@
 import { APP_URL } from '../config/appUrl';
+import { normalizarZona } from '../utils/zonaMapa';
 import { Response } from 'express';
 import path from 'path';
 import fs from 'fs';
@@ -12573,6 +12574,7 @@ export class CampanasController {
       updateData.hora_fin = tipoFinal === 'Tradicional'
         ? null
         : (data.hora_fin === undefined ? undefined : normalizaHoraHHMM(data.hora_fin));
+      updateData.zona_mapa = normalizarZona(data.zona_mapa);
       if (data.inicio_periodo) {
         // Anclar periodo a su catorcena al editar (evita re-inflar el sc). Ver anclarPeriodoCatorcena.
         const _anc = await anclarPeriodoCatorcena(prisma, currentCara.idquote, data.inicio_periodo, data.fin_periodo || data.inicio_periodo);
@@ -12960,6 +12962,7 @@ export class CampanasController {
         // Horario diario solo para circuitos digitales (feature Horario inicio/fin).
         hora_inicio: data.tipo === 'Digital' ? normalizaHoraHHMM(data.hora_inicio) : null,
         hora_fin: data.tipo === 'Digital' ? normalizaHoraHHMM(data.hora_fin) : null,
+        zona_mapa: normalizarZona(data.zona_mapa) ?? null,
       };
       if (data.inicio_periodo) {
         // Anclar el periodo del sc a su catorcena real: si no, una cara CATORCENA
@@ -13300,6 +13303,7 @@ export class CampanasController {
           updateData.hora_fin = tipoFinalBulk === 'Tradicional'
             ? null
             : (data.hora_fin === undefined ? undefined : normalizaHoraHHMM(data.hora_fin));
+          updateData.zona_mapa = normalizarZona(data.zona_mapa);
           if (data.inicio_periodo) {
             // Anclar periodo del sc a su catorcena (bulk). Ver anclarPeriodoCatorcena.
             const _anc = await anclarPeriodoCatorcena(prisma, currentCara?.idquote, data.inicio_periodo, data.fin_periodo || data.inicio_periodo);
