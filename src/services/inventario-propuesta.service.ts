@@ -51,6 +51,13 @@ export interface FilaInventarioPropuesta {
   numero_catorcena: number | null;
   anio_catorcena: number | null;
   formato: string | null;
+  // Ficha y métricas del proveedor (por sitio = cto; todas sus caras traen lo mismo).
+  cto: string | null;
+  imagen_url: string | null;
+  ficha_url: string | null;
+  alcance: number | null;
+  frecuencia: number | null;
+  impactos: number | null;
   // Versionado
   estado_version: EstadoVersion;
   version_completado: number | null;
@@ -104,7 +111,13 @@ const SQL_INVENTARIO_ACTUAL = `
     COALESCE(rsv.grupo_completo_id, rsv.id) as grupo_completo_id,
     cat.numero_catorcena,
     cat.año as anio_catorcena,
-    MAX(sc.formato) as formato
+    MAX(sc.formato) as formato,
+    MIN(i.cto) as cto,
+    MIN(i.imagen_url) as imagen_url,
+    MIN(i.ficha_url) as ficha_url,
+    MIN(i.alcance) as alcance,
+    MIN(i.frecuencia) as frecuencia,
+    MIN(i.impactos) as impactos
   FROM inventarios i
     INNER JOIN espacio_inventario epIn ON i.id = epIn.inventario_id
     INNER JOIN reservas rsv ON epIn.id = rsv.inventario_id AND rsv.deleted_at IS NULL
@@ -125,6 +138,7 @@ const SQL_NO_VIGENTES = (phReservas: string, phVersiones: string) => `
     i.id AS id, i.codigo_unico, i.mueble, i.estado, i.municipio, i.ubicacion, i.tipo_de_cara,
     i.latitud, i.longitud, i.plaza, i.tradicional_digital, i.ancho, i.alto, i.nivel_socioeconomico,
     i.tarifa_publica AS inv_tarifa,
+    i.cto, i.imagen_url, i.ficha_url, i.alcance, i.frecuencia, i.impactos,
     sc.articulo, sc.tipo AS tipo_medio, sc.inicio_periodo, sc.fin_periodo, sc.formato,
     sc.hora_inicio, sc.hora_fin,
     sc.tarifa_publica AS sc_tarifa, sc.costo, sc.caras,
@@ -158,6 +172,9 @@ export async function getInventarioActualPropuesta(propuestaId: number): Promise
     caras_totales: num(r.caras_totales),
     caras_bonificadas: num(r.caras_bonificadas),
     caras_renta: num(r.caras_renta),
+    alcance: numOrNull(r.alcance),
+    frecuencia: numOrNull(r.frecuencia),
+    impactos: numOrNull(r.impactos),
     estado_version: 'sin_version' as EstadoVersion,
     version_completado: null,
     fecha_completado: null,
@@ -324,6 +341,12 @@ export async function getInventarioPropuestaConVersion(propuestaId: number): Pro
           numero_catorcena: numOrNull(r.numero_catorcena),
           anio_catorcena: numOrNull(r.anio_catorcena),
           formato: (r.formato as string | null) ?? null,
+          cto: (r.cto as string | null) ?? null,
+          imagen_url: (r.imagen_url as string | null) ?? null,
+          ficha_url: (r.ficha_url as string | null) ?? null,
+          alcance: numOrNull(r.alcance),
+          frecuencia: numOrNull(r.frecuencia),
+          impactos: numOrNull(r.impactos),
           estado_version: 'no_vigente',
           version_completado: Number(r.version),
           fecha_completado: (r.fecha_completado as Date) ?? null,

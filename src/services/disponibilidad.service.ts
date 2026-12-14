@@ -50,6 +50,13 @@ export interface PiezaDisponible {
   orientacion: string | null;
   entre_calle_1: string | null;
   entre_calle_2: string | null;
+  // Ficha y métricas del proveedor, por sitio (cto): las caras de un sitio comparten valores.
+  cto?: string | null;
+  imagen_url?: string | null;
+  ficha_url?: string | null;
+  alcance?: number | null;
+  frecuencia?: number | null;
+  impactos?: number | null;
   espaciosLibres: number[]; // espacio_inventario.id libres en el periodo
   /** El circuito tiene zona por mapa y la pieza quedó fuera (se conserva porque ya estaba elegida/reservada). */
   fuera_zona?: boolean;
@@ -146,6 +153,7 @@ async function candidatosCara(cara: CaraRow) {
       plaza: true, estado: true, municipio: true, nivel_socioeconomico: true, tradicional_digital: true,
       latitud: true, longitud: true, ancho: true, alto: true, tarifa_publica: true, orientacion: true,
       entre_calle_1: true, entre_calle_2: true,
+      cto: true, imagen_url: true, ficha_url: true, alcance: true, frecuencia: true, impactos: true,
     },
     orderBy: { id: 'asc' },
   });
@@ -188,6 +196,7 @@ export async function disponiblesCara(cara: CaraRow, excludeCaraIds: number[], c
     .map((c) => ({
       ...c,
       tarifa_publica: c.tarifa_publica != null ? Number(c.tarifa_publica) : null,
+      frecuencia: c.frecuencia != null ? Number(c.frecuencia) : null,
       espaciosLibres: libresPorInv.get(c.id) || [],
       ...(fuera.has(c.id) ? { fuera_zona: true } : {}),
     }));
