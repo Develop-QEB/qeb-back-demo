@@ -669,6 +669,14 @@ export class InventariosController {
           mundialista: true,
           mueble_chico: true,
           isla_vip: true,
+          cto: true,
+          imagen_url: true,
+          ficha_url: true,
+          // Métricas de audiencia (columnas, orden y filtros del buscador).
+          aud_impactos: true,
+          aud_alcance: true,
+          aud_frecuencia: true,
+          aud_nivel: true,
         },
       });
 

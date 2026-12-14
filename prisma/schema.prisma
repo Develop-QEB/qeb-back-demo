@@ -75,13 +75,19 @@ model inventarios {
   bloqueo_fecha_fin    DateTime? @db.Date
   bloqueo_usuario_id   Int?
   bloqueo_aviso_at     DateTime? @db.DateTime(0)
-  // Fichas y métricas del proveedor (SANKOFA), por sitio: todas las caras de un
-  // mismo `cto` traen los mismos valores. Las columnas ya existen en la BD demo.
+  // Fichas del proveedor (foto y ficha técnica), rutas relativas al front.
   imagen_url           String?   @db.VarChar(500)
   ficha_url            String?   @db.VarChar(500)
-  alcance              Int?
-  frecuencia           Decimal?  @db.Decimal(6, 2)
-  impactos             Int?
+  // Métricas de audiencia del operador, por periodo base (ver
+  // services/audiencia.service.ts y prisma/sql/2026-12-14_audiencia.sql).
+  // aud_nivel = 'ubicacion': todas las caras de la ubicación (cto) guardan la
+  // misma cifra y el cálculo la cuenta una vez.
+  aud_impactos         Int?      @db.UnsignedInt
+  aud_alcance          Int?      @db.UnsignedInt
+  aud_frecuencia       Decimal?  @db.Decimal(6, 2)
+  aud_nivel            inventarios_aud_nivel?
+  aud_fuente           String?   @db.VarChar(120)
+  aud_actualizado      DateTime? @db.Date
 
   @@index([archivos_id], map: "idx_archivos_id")
   // Indices aditivos para dashboard.controller.ts (getStats/getInventoryDetail):
@@ -1215,4 +1221,41 @@ model propuesta_chat {
   created_at   DateTime @default(now()) @db.DateTime(0)
 
   @@index([propuesta_id], map: "idx_prop_chat")
+}
+
+enum inventarios_aud_nivel {
+  cara
+  ubicacion
+}
+
+enum audiencia_config_periodo_base {
+  mensual
+  catorcenal
+  semanal
+  diario
+}
+
+enum audiencia_config_tratamiento_ubicacion {
+  ubicacion
+  dividir
+  cara
+}
+
+/// Configuración de métricas de audiencia del cliente (una fila).
+model audiencia_config {
+  id                      Int                                    @id @default(autoincrement())
+  periodo_base            audiencia_config_periodo_base          @default(mensual)
+  tratamiento_ubicacion   audiencia_config_tratamiento_ubicacion @default(ubicacion)
+  horas_operacion_digital Decimal                                @default(24.0) @db.Decimal(4, 1)
+  spots_por_pantalla      Int                                    @default(1)
+  mostrar_en_compartir    Boolean                                @default(true)
+  updated_at              DateTime?                              @db.DateTime(0)
+}
+
+/// Interruptor "Mostrar métricas de audiencia" por propuesta.
+model propuesta_audiencia {
+  propuesta_id Int       @id
+  mostrar      Boolean
+  usuario_id   Int?
+  updated_at   DateTime? @db.DateTime(0)
 }

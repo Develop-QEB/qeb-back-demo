@@ -29,6 +29,7 @@ import {
   listarChat, emitirCambio, emitirChat, etiquetaCara, esCaraBonificada, caraEntraADisponibilidad,
   folioPropuesta, campaniaDePropuesta, sembrarSeleccion, reabrirSeleccion, sincronizarAjustes,
 } from '../services/disponibilidad.service';
+import { mostrarAudienciaPropuesta } from '../services/audiencia.service';
 import { esEstatusTentativo } from '../services/inventario-bloqueo.service';
 
 const STATUS_CERRADOS = ['Aprobada', 'Pase a ventas', 'Rechazada', 'Cancelada'];
@@ -60,6 +61,9 @@ async function contarReservasActivas(propuestaId: number): Promise<number> {
   return prisma.reservas.count({ where: { deleted_at: null, solicitudCaras_id: { in: caras.map((c) => c.id) } } });
 }
 
+/** Marca interna en `datos`: la propuesta muestra métricas de audiencia. */
+const AUDIENCIA = '__audiencia';
+
 /** Proyección de una pieza según los datos visibles elegidos para el cliente. */
 function piezaParaCliente(p: PiezaDisponible, datos: Set<string>) {
   return {
@@ -80,14 +84,16 @@ function piezaParaCliente(p: PiezaDisponible, datos: Set<string>) {
     tipo_de_cara: datos.has('flujo_nse') ? p.tipo_de_cara : null,
     nivel_socioeconomico: datos.has('flujo_nse') ? p.nivel_socioeconomico : null,
     fuera_zona: !!p.fuera_zona,
-    // Ficha y métricas del proveedor (por sitio = cto). Siempre visibles: son
-    // material comercial, no datos internos.
+    // Ficha del proveedor: siempre visible (material comercial).
     cto: p.cto ?? null,
     imagen_url: p.imagen_url ?? null,
     ficha_url: p.ficha_url ?? null,
-    alcance: p.alcance ?? null,
-    frecuencia: p.frecuencia ?? null,
-    impactos: p.impactos ?? null,
+    // Métricas del operador por cara (dato, no cálculo): solo si la propuesta
+    // las muestra (interruptor "Mostrar métricas de audiencia").
+    aud_impactos: datos.has(AUDIENCIA) ? p.aud_impactos ?? null : null,
+    aud_alcance: datos.has(AUDIENCIA) ? p.aud_alcance ?? null : null,
+    aud_frecuencia: datos.has(AUDIENCIA) ? p.aud_frecuencia ?? null : null,
+    aud_nivel: datos.has(AUDIENCIA) ? p.aud_nivel ?? null : null,
   };
 }
 
@@ -100,10 +106,10 @@ async function piezasPorId(ids: number[]) {
       plaza: true, estado: true, municipio: true, nivel_socioeconomico: true, tradicional_digital: true,
       latitud: true, longitud: true, ancho: true, alto: true, tarifa_publica: true, orientacion: true,
       entre_calle_1: true, entre_calle_2: true,
-      cto: true, imagen_url: true, ficha_url: true, alcance: true, frecuencia: true, impactos: true,
+      cto: true, imagen_url: true, ficha_url: true, aud_impactos: true, aud_alcance: true, aud_frecuencia: true, aud_nivel: true,
     },
   });
-  return new Map(rows.map((r) => [r.id, { ...r, tarifa_publica: r.tarifa_publica != null ? Number(r.tarifa_publica) : null, frecuencia: r.frecuencia != null ? Number(r.frecuencia) : null, espaciosLibres: [] } as PiezaDisponible]));
+  return new Map(rows.map((r) => [r.id, { ...r, tarifa_publica: r.tarifa_publica != null ? Number(r.tarifa_publica) : null, aud_frecuencia: r.aud_frecuencia != null ? Number(r.aud_frecuencia) : null, espaciosLibres: [] } as PiezaDisponible]));
 }
 
 /** Un circuito como lo ve el cliente (lo disponible + lo que eligió aunque ya se haya vendido). */
@@ -487,9 +493,12 @@ export const disponibilidadController = {
         prisma.cotizacion.findFirst({ where: { id_propuesta: id }, select: { nombre_campania: true, fecha_inicio: true, fecha_fin: true } }),
       ]);
       const datos = new Set(config.datos.split(',').filter(Boolean));
+      const audienciaVisible = await mostrarAudienciaPropuesta(id);
+      const datosPiezas = new Set(datos);
+      if (audienciaVisible) datosPiezas.add(AUDIENCIA);
       const est = await estadoCircuitos(id);
       const circuitos = [];
-      for (const e of est) circuitos.push(await circuitoCliente(e, est, datos));
+      for (const e of est) circuitos.push(await circuitoCliente(e, est, datosPiezas));
 
       // Ya enviada: el cliente ve lo que quedó reservado en la propuesta.
       let reservado: unknown[] = [];
@@ -516,6 +525,7 @@ export const disponibilidadController = {
           ajuste: !!config.seleccion_at && config.estado === 'enviada',
           cerrada: ctx.cerrada,
           en_campania: !!ctx.campania,
+          audiencia_visible: audienciaVisible,
           circuitos,
           reservado,
           chat: (await listarChat(id)).map((m) => ({ id: m.id, autor: m.autor, nombre: m.autor === 'asesor' ? (m.nombre || 'Asesor') : 'Tú', mensaje: m.mensaje, created_at: m.created_at })),

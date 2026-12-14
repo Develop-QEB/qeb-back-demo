@@ -20,6 +20,7 @@ import { getEspaciosBloqueados, createReservaConLock, venderReservasPropuestaCon
 import { evaluarCompletadoSeguro, evaluarCompletadoPorReservasSeguro } from '../services/circuito-completado.service';
 import { registrarPaseVentasSeguro } from '../services/pase-ventas.service';
 import { getInventarioPropuestaConVersion } from '../services/inventario-propuesta.service';
+import { calcularAudienciaRegistro, mostrarAudienciaPropuesta } from '../services/audiencia.service';
 import { listarCapasPropuesta } from '../services/capas-mapa.service';
 import { isCircuitoDigital } from '../lib/circuitos';
 import { bonifCaraOverride, rtCarasInvariante, esArticuloServicioCF } from '../utils/bonifCara';
@@ -3455,6 +3456,18 @@ export class PropuestasController {
       // por capa). Ver capas-mapa.service.ts.
       const capas = await listarCapasPropuesta(propuestaId, { soloVisibles: true });
 
+      // Métricas de audiencia (servicio único) sobre lo reservado/vendido. Solo
+      // viajan si la propuesta las muestra (interruptor al compartir).
+      const audienciaVisible = await mostrarAudienciaPropuesta(propuestaId);
+      // Campaña viva = se calcula sobre lo vendido; si no, sobre lo reservado.
+      const campaniaViva = !!campania && !['inactiva', 'rechazada', 'cancelada'].includes((campania.status || '').toLowerCase());
+      const audiencia = audienciaVisible
+        ? await calcularAudienciaRegistro(campaniaViva ? 'campania' : 'propuesta', campaniaViva ? campania!.id : propuestaId)
+        : null;
+      const inventarioCliente = audienciaVisible
+        ? serializedInventario
+        : serializedInventario.map(({ aud_impactos: _i, aud_alcance: _a, aud_frecuencia: _f, aud_nivel: _n, ...fila }) => fila);
+
       res.json({
         success: true,
         data: {
@@ -3495,8 +3508,10 @@ export class PropuestasController {
             status: campania.status,
           } : null,
           caras,
-          inventario: serializedInventario,
+          inventario: inventarioCliente,
           capas,
+          audiencia_visible: audienciaVisible,
+          audiencia,
         },
       });
     } catch (error) {
