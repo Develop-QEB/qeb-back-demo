@@ -983,6 +983,11 @@ model chatbot_logs {
   categoria   String?   @db.VarChar(255)
   off_topic   Boolean?  @default(false)
   created_at  DateTime? @default(now()) @db.Timestamp(0)
+  // Retomar conversaciones de QEBooh: id que genera el chat y botones de la respuesta (JSON).
+  conversacion_id String? @db.VarChar(40)
+  acciones        String? @db.LongText
+
+  @@index([user_id, conversacion_id], map: "idx_chatbot_conv")
 }
 
 model analisis_ocupacion {

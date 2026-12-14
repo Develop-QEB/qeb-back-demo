@@ -1384,14 +1384,30 @@ export class ChatbotController {
     userId: number, nombre: string, email: string, rol: string,
     pantalla: string | null, modal: string | null,
     pregunta: string, respuesta: string, offTopic: boolean,
+    // Para retomar conversaciones: a qué conversación pertenece y los botones de la respuesta.
+    conversacionId: string | null = null, acciones: AccionChat[] = [],
   ): Promise<void> {
     try {
       await this.ensureTable();
       const categoria = offTopic ? 'off_topic' : this.classifyQuestion(pregunta);
-      await prisma.$executeRawUnsafe(
+      const base = [userId, nombre, email, rol, pantalla, modal, pregunta, respuesta, categoria, offTopic ? 1 : 0];
+      const insertarSimple = () => prisma.$executeRawUnsafe(
         'INSERT INTO chatbot_logs (user_id, user_nombre, user_email, rol, pantalla, modal, pregunta, respuesta, categoria, off_topic) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        userId, nombre, email, rol, pantalla, modal, pregunta, respuesta, categoria, offTopic ? 1 : 0,
+        ...base,
       );
+      if (conversacionId) {
+        try {
+          await prisma.$executeRawUnsafe(
+            'INSERT INTO chatbot_logs (user_id, user_nombre, user_email, rol, pantalla, modal, pregunta, respuesta, categoria, off_topic, conversacion_id, acciones) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ...base, conversacionId, acciones.length ? JSON.stringify(acciones) : null,
+          );
+        } catch {
+          // Las columnas conversacion_id/acciones aún no existen en esta base: se guarda como antes.
+          await insertarSimple();
+        }
+      } else {
+        await insertarSimple();
+      }
       emitToChatbotAdmin({ user_nombre: nombre, user_email: email, rol, pantalla, modal, pregunta, respuesta, categoria, off_topic: offTopic });
     } catch (err) {
       console.error('[Chatbot] Error logging conversation:', err);
@@ -1552,6 +1568,10 @@ export class ChatbotController {
 
       const lastUserMessage = [...messages].reverse().find((m: { role: string }) => m.role === 'user');
       const pregunta = lastUserMessage?.content || '';
+      // Identificador de la conversación que genera el chat del front (para retomarla después).
+      const conversacionId = typeof req.body.conversacionId === 'string' && /^[A-Za-z0-9_-]{8,40}$/.test(req.body.conversacionId)
+        ? req.body.conversacionId as string
+        : null;
 
       // Con herramientas de consulta (CHATBOT_TOOLS_ENABLED) NO se aplica el filtro por
       // palabras: bloquea preguntas válidas de datos ("campañas de Netflix", "Amazon",
@@ -1566,7 +1586,7 @@ export class ChatbotController {
           permisos || null,
           typeof req.body.contextoFormulario === 'string' ? req.body.contextoFormulario : null,
         );
-        this.logConversation(userId, userName, userEmail, userRol, pantalla || null, modal || null, pregunta, reply, false).catch(() => {});
+        this.logConversation(userId, userName, userEmail, userRol, pantalla || null, modal || null, pregunta, reply, false, conversacionId, acciones).catch(() => {});
         // acciones: botones que el chat ofrece bajo la respuesta (p. ej. abrir una
         // solicitud prellenada). Un front anterior las ignora y solo muestra el texto.
         res.json({ success: true, data: { reply, acciones } });
@@ -1575,7 +1595,7 @@ export class ChatbotController {
 
       if (lastUserMessage && this.isClearlyOffTopic(pregunta)) {
         const offTopicReply = 'Hola! Soy QEBooh y estoy aqui para ayudarte con todo lo relacionado a la plataforma QEB. Tienes alguna duda sobre el sistema?';
-        this.logConversation(userId, userName, userEmail, userRol, pantalla || null, modal || null, pregunta, offTopicReply, true).catch(() => {});
+        this.logConversation(userId, userName, userEmail, userRol, pantalla || null, modal || null, pregunta, offTopicReply, true, conversacionId).catch(() => {});
         res.json({ success: true, data: { reply: offTopicReply } });
         return;
       }
@@ -1599,13 +1619,83 @@ export class ChatbotController {
       const textBlock = response.content.find((b: { type: string }) => b.type === 'text') as { type: 'text'; text: string } | undefined;
       const reply = textBlock ? textBlock.text : '';
 
-      this.logConversation(userId, userName, userEmail, userRol, pantalla || null, modal || null, pregunta, reply, false).catch(() => {});
+      this.logConversation(userId, userName, userEmail, userRol, pantalla || null, modal || null, pregunta, reply, false, conversacionId).catch(() => {});
 
       res.json({ success: true, data: { reply } });
     } catch (error) {
       console.error('Error en chatbot:', error);
       const message = error instanceof Error ? error.message : 'Error en el chatbot';
       res.status(500).json({ success: false, error: message });
+    }
+  }
+
+  /**
+   * Conversaciones del usuario en sesión, para retomarlas desde el chat. Solo las que ya
+   * traen conversacion_id (las anteriores a esa columna no se pueden retomar).
+   */
+  async misConversaciones(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const userId = req.user?.userId || 0;
+      let rows: any[] = [];
+      try {
+        rows = await prisma.$queryRawUnsafe<any[]>(
+          `SELECT l.conversacion_id AS id, COUNT(*) AS mensajes, MIN(l.created_at) AS inicio, MAX(l.created_at) AS ultima,
+                  (SELECT p.pregunta FROM chatbot_logs p WHERE p.user_id = l.user_id AND p.conversacion_id = l.conversacion_id ORDER BY p.id ASC LIMIT 1) AS titulo
+             FROM chatbot_logs l
+            WHERE l.user_id = ? AND l.conversacion_id IS NOT NULL AND l.created_at >= DATE_SUB(NOW(), INTERVAL 90 DAY)
+            GROUP BY l.user_id, l.conversacion_id
+            ORDER BY ultima DESC
+            LIMIT 40`,
+          userId,
+        );
+      } catch {
+        rows = []; // la columna conversacion_id aún no existe en esta base
+      }
+      res.json({
+        success: true,
+        data: rows.map(r => ({
+          id: String(r.id),
+          titulo: String(r.titulo || '').replace(/\s+/g, ' ').trim().slice(0, 90),
+          mensajes: Number(r.mensajes),
+          inicio: r.inicio,
+          ultima: r.ultima,
+        })),
+      });
+    } catch (error) {
+      console.error('Error listando conversaciones de QEBooh:', error);
+      res.status(500).json({ success: false, error: 'Error al obtener tus conversaciones' });
+    }
+  }
+
+  /** Mensajes de una conversación del usuario en sesión (nunca de otro usuario). */
+  async conversacion(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const userId = req.user?.userId || 0;
+      const id = String(req.params.id || '');
+      if (!/^[A-Za-z0-9_-]{8,40}$/.test(id)) {
+        res.status(400).json({ success: false, error: 'Conversación inválida' });
+        return;
+      }
+      let rows: any[] = [];
+      try {
+        rows = await prisma.$queryRawUnsafe<any[]>(
+          'SELECT id, pregunta, respuesta, acciones, created_at FROM chatbot_logs WHERE user_id = ? AND conversacion_id = ? ORDER BY id ASC LIMIT 300',
+          userId, id,
+        );
+      } catch {
+        rows = [];
+      }
+      const mensajes: { role: 'user' | 'assistant'; content: string; acciones?: unknown[]; created_at: Date }[] = [];
+      for (const r of rows) {
+        let acciones: unknown[] = [];
+        try { const a = r.acciones ? JSON.parse(String(r.acciones)) : []; if (Array.isArray(a)) acciones = a; } catch { /* botones ilegibles: se omiten */ }
+        mensajes.push({ role: 'user', content: String(r.pregunta || ''), created_at: r.created_at });
+        mensajes.push({ role: 'assistant', content: String(r.respuesta || ''), acciones, created_at: r.created_at });
+      }
+      res.json({ success: true, data: { id, mensajes } });
+    } catch (error) {
+      console.error('Error cargando conversación de QEBooh:', error);
+      res.status(500).json({ success: false, error: 'Error al cargar la conversación' });
     }
   }
 
