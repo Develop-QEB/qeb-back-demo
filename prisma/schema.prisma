@@ -75,6 +75,13 @@ model inventarios {
   bloqueo_fecha_fin    DateTime? @db.Date
   bloqueo_usuario_id   Int?
   bloqueo_aviso_at     DateTime? @db.DateTime(0)
+  // Fichas y métricas del proveedor (SANKOFA), por sitio: todas las caras de un
+  // mismo `cto` traen los mismos valores. Las columnas ya existen en la BD demo.
+  imagen_url           String?   @db.VarChar(500)
+  ficha_url            String?   @db.VarChar(500)
+  alcance              Int?
+  frecuencia           Decimal?  @db.Decimal(6, 2)
+  impactos             Int?
 
   @@index([archivos_id], map: "idx_archivos_id")
   // Indices aditivos para dashboard.controller.ts (getStats/getInventoryDetail):

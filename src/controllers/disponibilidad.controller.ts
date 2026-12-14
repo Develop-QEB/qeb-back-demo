@@ -80,6 +80,14 @@ function piezaParaCliente(p: PiezaDisponible, datos: Set<string>) {
     tipo_de_cara: datos.has('flujo_nse') ? p.tipo_de_cara : null,
     nivel_socioeconomico: datos.has('flujo_nse') ? p.nivel_socioeconomico : null,
     fuera_zona: !!p.fuera_zona,
+    // Ficha y métricas del proveedor (por sitio = cto). Siempre visibles: son
+    // material comercial, no datos internos.
+    cto: p.cto ?? null,
+    imagen_url: p.imagen_url ?? null,
+    ficha_url: p.ficha_url ?? null,
+    alcance: p.alcance ?? null,
+    frecuencia: p.frecuencia ?? null,
+    impactos: p.impactos ?? null,
   };
 }
 
@@ -92,9 +100,10 @@ async function piezasPorId(ids: number[]) {
       plaza: true, estado: true, municipio: true, nivel_socioeconomico: true, tradicional_digital: true,
       latitud: true, longitud: true, ancho: true, alto: true, tarifa_publica: true, orientacion: true,
       entre_calle_1: true, entre_calle_2: true,
+      cto: true, imagen_url: true, ficha_url: true, alcance: true, frecuencia: true, impactos: true,
     },
   });
-  return new Map(rows.map((r) => [r.id, { ...r, tarifa_publica: r.tarifa_publica != null ? Number(r.tarifa_publica) : null, espaciosLibres: [] } as PiezaDisponible]));
+  return new Map(rows.map((r) => [r.id, { ...r, tarifa_publica: r.tarifa_publica != null ? Number(r.tarifa_publica) : null, frecuencia: r.frecuencia != null ? Number(r.frecuencia) : null, espaciosLibres: [] } as PiezaDisponible]));
 }
 
 /** Un circuito como lo ve el cliente (lo disponible + lo que eligió aunque ya se haya vendido). */
