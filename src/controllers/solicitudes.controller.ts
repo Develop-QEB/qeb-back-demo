@@ -1,4 +1,5 @@
 import { APP_URL } from '../config/appUrl';
+import { normalizarZona } from '../utils/zonaMapa';
 import { Response } from 'express';
 import prisma from '../utils/prisma';
 import { AuthRequest } from '../types';
@@ -2583,6 +2584,7 @@ export class SolicitudesController {
               // Horario diario solo para circuitos digitales (feature Horario inicio/fin).
               hora_inicio: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_inicio) : null,
               hora_fin: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_fin) : null,
+              zona_mapa: normalizarZona(cara.zona_mapa) ?? null,
             },
           });
           // grupo_masivo_id (campo nuevo, escrito por SQL crudo hasta regenerar Prisma client)
@@ -4043,6 +4045,7 @@ export class SolicitudesController {
                 grupo_rt_bf: cara.grupo_rt_bf || null,
                 hora_inicio: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_inicio) : null,
                 hora_fin: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_fin) : null,
+                zona_mapa: normalizarZona(cara.zona_mapa),
               },
             });
             if (cara.grupo_masivo_id) {
@@ -4081,6 +4084,7 @@ export class SolicitudesController {
                 grupo_rt_bf: cara.grupo_rt_bf || null,
                 hora_inicio: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_inicio) : null,
                 hora_fin: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_fin) : null,
+                zona_mapa: normalizarZona(cara.zona_mapa) ?? null,
               },
             });
             // grupo_masivo_id (SQL crudo hasta regenerar Prisma client)

@@ -17,6 +17,7 @@
  *   POST   /chat                             mensaje del cliente
  *   POST   /enviar                           enviar selección → reservas en la propuesta
  */
+import { parseZona, dentroDeZona, normalizarZona } from '../utils/zonaMapa';
 import { Request, Response } from 'express';
 import prisma from '../utils/prisma';
 import { AuthRequest } from '../types';
@@ -26,7 +27,7 @@ import {
   getConfig, getConfigPorToken, nuevoToken, limpiarCsv, estadoCircuitos, getCarasPropuesta,
   reservasPropuesta, disponiblesCara, reservarPieza, recomendarSwitch, notificarPropuesta,
   listarChat, emitirCambio, emitirChat, etiquetaCara, esCaraBonificada, caraEntraADisponibilidad,
-  folioPropuesta, reabrirSeleccion, sincronizarAjustes,
+  folioPropuesta, campaniaDePropuesta, sembrarSeleccion, reabrirSeleccion, sincronizarAjustes,
 } from '../services/disponibilidad.service';
 import { esEstatusTentativo } from '../services/inventario-bloqueo.service';
 
@@ -35,6 +36,18 @@ const STATUS_CERRADOS = ['Aprobada', 'Pase a ventas', 'Rechazada', 'Cancelada'];
 const err = (res: Response, code: number, error: string, extra: Record<string, unknown> = {}) => {
   res.status(code).json({ success: false, error, ...extra });
 };
+
+/**
+ * Cerrada = ya no admite cambios. Una propuesta aprobada / en pase a ventas
+ * sigue abierta si su campaña está viva: desde Campañas se completan circuitos
+ * o se atienden circuitos nuevos con la misma vista del cliente.
+ */
+async function contexto(propuesta: { id: number; status: string }) {
+  const campania = await campaniaDePropuesta(propuesta.id);
+  const cerrada = ['Rechazada', 'Cancelada'].includes(propuesta.status)
+    || (STATUS_CERRADOS.includes(propuesta.status) && !campania);
+  return { campania, cerrada };
+}
 
 async function propuestaViva(id: number) {
   if (!id || Number.isNaN(id)) return null;
@@ -66,6 +79,7 @@ function piezaParaCliente(p: PiezaDisponible, datos: Set<string>) {
     tarifa_publica: datos.has('tarifa') ? p.tarifa_publica : null,
     tipo_de_cara: datos.has('flujo_nse') ? p.tipo_de_cara : null,
     nivel_socioeconomico: datos.has('flujo_nse') ? p.nivel_socioeconomico : null,
+    fuera_zona: !!p.fuera_zona,
   };
 }
 
@@ -90,9 +104,14 @@ async function circuitoCliente(est: EstadoCircuito, todos: EstadoCircuito[], dat
   const dispIds = new Set(est.disponibles.map((p) => p.id));
   const vendidosIds = est.seleccion.filter((k) => !dispIds.has(k));
   const vendidos = await piezasPorId(vendidosIds);
+  const zona = parseZona(est.cara.zona_mapa);
   const items = [
     ...est.disponibles.filter((p) => !elegidoEnOtro.has(p.id)).map((p) => ({ ...piezaParaCliente(p, datos), vendido: false })),
-    ...vendidosIds.map((k) => vendidos.get(k)).filter(Boolean).map((p) => ({ ...piezaParaCliente(p as PiezaDisponible, datos), vendido: true })),
+    ...vendidosIds.map((k) => vendidos.get(k)).filter(Boolean).map((p) => ({
+      ...piezaParaCliente(p as PiezaDisponible, datos),
+      vendido: true,
+      fuera_zona: !dentroDeZona((p as PiezaDisponible).latitud, (p as PiezaDisponible).longitud, zona),
+    })),
   ];
   const maxCantidad = est.disponibles.filter((p) => !elegidoEnOtro.has(p.id)).length;
   return {
@@ -108,6 +127,8 @@ async function circuitoCliente(est: EstadoCircuito, todos: EstadoCircuito[], dat
     cantidad: est.cantidadObjetivo,
     max_cantidad: maxCantidad,
     seleccion: est.seleccion,
+    // Zona por mapa (pines y radios) para dibujarla en la vista del cliente.
+    zona,
     items,
   };
 }
@@ -154,6 +175,7 @@ export const disponibilidadController = {
           ciudad: (c.ciudad as string) || null,
           inicio_periodo: ini,
           fin_periodo: fin,
+          zona_mapa: normalizarZona(c.zona_mapa) ?? null,
         } as unknown as Parameters<typeof disponiblesCara>[0];
         const id = Number(c.id);
         const piezas = await disponiblesCara(cara, Number.isFinite(id) && id > 0 ? [id] : []);
@@ -171,7 +193,8 @@ export const disponibilidadController = {
       const id = parseInt(req.params.id, 10);
       const propuesta = await propuestaViva(id);
       if (!propuesta) return err(res, 404, 'Propuesta no encontrada');
-      if (!STATUS_CERRADOS.includes(propuesta.status)) await sincronizarAjustes(id);
+      const ctx = await contexto(propuesta);
+      if (!ctx.cerrada) await sincronizarAjustes(id);
       const config = await getConfig(id);
       const caras = await getCarasPropuesta(id);
       const reservas = await reservasPropuesta(id);
@@ -195,6 +218,9 @@ export const disponibilidadController = {
           disponibles: e.disponibles.length,
           seleccionados: e.seleccion.length,
           reservados: reservas.filter((r) => r.solicitudCaras_id === e.cara.id).length,
+          zona: parseZona(e.cara.zona_mapa),
+          fuera_zona: reservas.filter((r) => r.solicitudCaras_id === e.cara.id && r.fuera_zona).length
+            + e.disponibles.filter((p) => p.fuera_zona && e.seleccion.includes(p.id) && !reservas.some((r) => r.solicitudCaras_id === e.cara.id && r.inventario_id === p.id)).length,
           reservas: reservas.filter((r) => r.solicitudCaras_id === e.cara.id),
         }));
       }
@@ -220,7 +246,8 @@ export const disponibilidadController = {
           recomendado: recomendarSwitch(caras),
           reservas_activas: reservasCount,
           hay_ocupados: reservas.some((r) => r.ocupado),
-          cerrada: STATUS_CERRADOS.includes(propuesta.status),
+          cerrada: ctx.cerrada,
+          campania: ctx.campania,
           circuitos,
           chat: config?.activo ? await listarChat(id) : [],
         },
@@ -236,7 +263,8 @@ export const disponibilidadController = {
       const id = parseInt(req.params.id, 10);
       const propuesta = await propuestaViva(id);
       if (!propuesta) return err(res, 404, 'Propuesta no encontrada');
-      if (STATUS_CERRADOS.includes(propuesta.status)) return err(res, 409, `La propuesta está en "${propuesta.status}": ya no se puede cambiar el método.`);
+      const ctx = await contexto(propuesta);
+      if (ctx.cerrada) return err(res, 409, `La propuesta está en "${propuesta.status}": ya no se puede cambiar el método.`);
 
       const { activo, piezas, datos, origen } = req.body as { activo?: boolean; piezas?: unknown; datos?: unknown; origen?: string };
       const actual = await getConfig(id);
@@ -250,7 +278,8 @@ export const disponibilidadController = {
       if (typeof activo === 'boolean' && activo !== !!actual?.activo) {
         if (activo) {
           const n = await contarReservasActivas(id);
-          if (n > 0) {
+          // En una campaña lo ya vendido se queda: el cliente lo ve marcado y completa lo que falta.
+          if (n > 0 && !ctx.campania) {
             return err(res, 409, `La propuesta ya tiene ${n} reserva(s) hechas a mano. Quítalas antes de encender el switch de disponibilidad.`);
           }
           data.activo = true;
@@ -272,6 +301,7 @@ export const disponibilidadController = {
         : await prisma.propuesta_disponibilidad.create({
           data: { propuesta_id: id, token: nuevoToken(), created_by: req.user?.userId ?? null, ...data },
         });
+      if (data.activo === true && ctx.campania) await sembrarSeleccion(id);
       emitirCambio(id, config.token, 'config');
       res.json({ success: true, data: config });
     } catch (e) {
@@ -333,7 +363,8 @@ export const disponibilidadController = {
       const { reservaId, inventarioId } = req.body as { reservaId: number; inventarioId: number };
       const propuesta = await propuestaViva(id);
       if (!propuesta) return err(res, 404, 'Propuesta no encontrada');
-      if (STATUS_CERRADOS.includes(propuesta.status)) return err(res, 409, `La propuesta está en "${propuesta.status}".`);
+      const ctx = await contexto(propuesta);
+      if (ctx.cerrada) return err(res, 409, `La propuesta está en "${propuesta.status}".`);
       const reservas = await reservasPropuesta(id);
       const vieja = reservas.find((r) => r.reserva_id === Number(reservaId));
       if (!vieja) return err(res, 404, 'Reserva no encontrada en esta propuesta');
@@ -347,6 +378,7 @@ export const disponibilidadController = {
       const r = await reservarPieza({
         propuestaId: id, clienteId: propuesta.cliente_id, cara, pieza, excludeCaraIds: carasIds,
         espaciosUsados: new Set(reservas.map((x) => x.espacio_id)), tipoPeriodo: null,
+        vendido: !!ctx.campania && !esEstatusTentativo(vieja.estatus),
       });
       if (!r.ok) return err(res, 409, `No se pudo reservar: ${r.motivo}`);
       await prisma.reservas.update({ where: { id: vieja.reserva_id }, data: { deleted_at: new Date() } });
@@ -378,7 +410,7 @@ export const disponibilidadController = {
       const id = parseInt(req.params.id, 10);
       const propuesta = await propuestaViva(id);
       if (!propuesta) return err(res, 404, 'Propuesta no encontrada');
-      if (STATUS_CERRADOS.includes(propuesta.status)) return err(res, 409, `La propuesta está en "${propuesta.status}": ya no se puede reabrir.`);
+      if ((await contexto(propuesta)).cerrada) return err(res, 409, `La propuesta está en "${propuesta.status}": ya no se puede reabrir.`);
       const config = await getConfig(id);
       if (!config?.activo) return err(res, 409, 'Enciende el switch de disponibilidad primero.');
       if (config.estado !== 'seleccion_recibida') return err(res, 409, 'El cliente ya puede elegir: la vista está abierta.');
@@ -433,7 +465,8 @@ export const disponibilidadController = {
       const id = config.propuesta_id;
       const propuesta = await propuestaViva(id);
       if (!propuesta) return err(res, 404, 'Este enlace ya no está disponible.');
-      if (!STATUS_CERRADOS.includes(propuesta.status) && await sincronizarAjustes(id)) {
+      const ctx = await contexto(propuesta);
+      if (!ctx.cerrada && await sincronizarAjustes(id)) {
         Object.assign(config, await getConfig(id));
       }
       const folio = await folioPropuesta(id);
@@ -472,7 +505,8 @@ export const disponibilidadController = {
           estado: config.estado,
           seleccion_at: config.seleccion_at,
           ajuste: !!config.seleccion_at && config.estado === 'enviada',
-          cerrada: STATUS_CERRADOS.includes(propuesta.status),
+          cerrada: ctx.cerrada,
+          en_campania: !!ctx.campania,
           circuitos,
           reservado,
           chat: (await listarChat(id)).map((m) => ({ id: m.id, autor: m.autor, nombre: m.autor === 'asesor' ? (m.nombre || 'Asesor') : 'Tú', mensaje: m.mensaje, created_at: m.created_at })),
@@ -498,10 +532,9 @@ export const disponibilidadController = {
       if (!c) return err(res, 404, 'Circuito no encontrado');
 
       if (!seleccionado) {
-        if (config.seleccion_at) {
-          const firme = (await reservasPropuesta(id)).some((r) => r.solicitudCaras_id === caraId && r.inventario_id === inventarioId && !esEstatusTentativo(r.estatus));
-          if (firme) return err(res, 409, 'Ese espacio ya quedó vendido para tu campaña: no se puede quitar.');
-        }
+        // Lo vendido (ajuste tras pase a ventas, o campaña en curso) no se quita desde la vista del cliente.
+        const firme = (await reservasPropuesta(id)).some((r) => r.solicitudCaras_id === caraId && r.inventario_id === inventarioId && !esEstatusTentativo(r.estatus));
+        if (firme) return err(res, 409, 'Ese espacio ya quedó vendido para tu campaña: no se puede quitar.');
         await prisma.propuesta_disponibilidad_sel.deleteMany({ where: { propuesta_id: id, solicitudCaras_id: caraId, inventario_id: inventarioId } });
       } else {
         if (!c.disponibles.some((p) => p.id === inventarioId)) return err(res, 409, 'Ese espacio ya no está disponible.');
@@ -525,36 +558,9 @@ export const disponibilidadController = {
     }
   },
 
-  async publicCantidad(req: Request, res: Response): Promise<void> {
-    try {
-      const config = await getConfigPorToken(req.params.token);
-      if (!config?.activo) return err(res, 404, 'Este enlace ya no está disponible.');
-      if (config.estado === 'seleccion_recibida') return err(res, 409, 'Tu selección ya se envió.');
-      const id = config.propuesta_id;
-      const caraId = Number(req.body?.caraId);
-      const cantidad = Math.round(Number(req.body?.cantidad));
-      const est = await estadoCircuitos(id);
-      const c = est.find((e) => e.cara.id === caraId);
-      if (!c) return err(res, 404, 'Circuito no encontrado');
-      const elegidoEnOtro = new Set<number>();
-      est.forEach((o) => { if (o.cara.id !== caraId) o.seleccion.forEach((k) => elegidoEnOtro.add(k)); });
-      const max = c.disponibles.filter((p) => !elegidoEnOtro.has(p.id)).length;
-      const dispIds = new Set(c.disponibles.map((p) => p.id));
-      const vigentes = c.seleccion.filter((k) => dispIds.has(k)).length;
-      if (!Number.isFinite(cantidad) || cantidad < 1) return err(res, 400, 'La cantidad mínima es 1.');
-      if (cantidad > max) return err(res, 409, `Solo hay ${max} espacio(s) disponibles en este circuito.`);
-      if (cantidad < vigentes) return err(res, 409, `Tienes ${vigentes} elegidos. Quita uno para bajar la cantidad.`);
-      await prisma.propuesta_disponibilidad_cant.upsert({
-        where: { propuesta_id_solicitudCaras_id: { propuesta_id: id, solicitudCaras_id: caraId } },
-        create: { propuesta_id: id, solicitudCaras_id: caraId, cantidad_original: c.cantidadBase, cantidad_cliente: cantidad },
-        update: { cantidad_cliente: cantidad },
-      });
-      emitirCambio(id, null, 'cantidad');
-      res.json({ success: true });
-    } catch (e) {
-      console.error('[disponibilidad.publicCantidad]', e);
-      err(res, 500, 'No se pudo cambiar la cantidad');
-    }
+  /** La cantidad de caras la define la solicitud: el cliente la pide por el chat y el asesor ajusta el circuito. */
+  async publicCantidad(_req: Request, res: Response): Promise<void> {
+    err(res, 409, 'La cantidad la define tu asesor. Si quieres más o menos espacios, pídeselo por el chat.');
   },
 
   async publicChat(req: Request, res: Response): Promise<void> {
@@ -582,7 +588,8 @@ export const disponibilidadController = {
       const id = config.propuesta_id;
       const propuesta = await propuestaViva(id);
       if (!propuesta) return err(res, 404, 'Este enlace ya no está disponible.');
-      if (STATUS_CERRADOS.includes(propuesta.status)) return err(res, 409, 'Esta propuesta ya está cerrada.');
+      const ctx = await contexto(propuesta);
+      if (ctx.cerrada) return err(res, 409, 'Esta propuesta ya está cerrada.');
 
       const est = await estadoCircuitos(id);
       // Validación: cada circuito completo (o con todo lo que hay, si hay menos
@@ -622,6 +629,7 @@ export const disponibilidadController = {
           const r = await reservarPieza({
             propuestaId: id, clienteId: propuesta.cliente_id, cara: e.cara, pieza,
             excludeCaraIds: carasIds, espaciosUsados, tipoPeriodo: cot?.tipo_periodo,
+            vendido: !!ctx.campania,
           });
           if (r.ok) creadas++; else fallidos.push(`${pieza.codigo_unico || k} (${r.motivo})`);
         }
@@ -664,7 +672,7 @@ export const disponibilidadController = {
         : `El cliente eligió ${creadas} espacio(s).`) +
         (cambios.length ? ` Cambió cantidades: ${cambios.join('; ')}.` : '') +
         (fallidos.length ? ` No se pudieron reservar: ${fallidos.join(', ')}.` : '');
-      void notificarPropuesta(id, `${ajuste ? 'Ajuste' : 'Selección'} del cliente · Propuesta #${folio}`, desc, { categoria: 'cambio_estatus', autor: 'Cliente' });
+      void notificarPropuesta(id, `${ajuste ? 'Ajuste' : 'Selección'} del cliente · ${ctx.campania ? 'Campaña' : 'Propuesta'} #${folio}`, desc, { categoria: 'cambio_estatus', autor: 'Cliente' });
       await logHistorial({
         tipo: 'propuesta', refId: id, accion: `Selección del cliente (switch de disponibilidad) en propuesta #${id}`,
         usuario: 'Cliente', origen: 'Vista de disponibilidad', extras: { creadas, quitadas, ajuste, cambios, fallidos },

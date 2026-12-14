@@ -667,6 +667,9 @@ model solicitudCaras {
   // NULL = sin horario (tradicional / no aplica). Feature "Horario inicio/fin - Digital".
   hora_inicio          String?  @db.VarChar(5)
   hora_fin             String?  @db.VarChar(5)
+  // Zona por mapa: JSON {pines:[{lat,lng,range,name?}]}. NULL = zona por campos.
+  // Con zona, `ciudad` (municipios) no filtra: la sustituyen los pines.
+  zona_mapa            String?  @db.LongText
 
   @@index([idquote])
   @@index([inicio_periodo, fin_periodo], map: "idx_periodos")
