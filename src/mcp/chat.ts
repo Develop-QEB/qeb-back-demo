@@ -147,7 +147,7 @@ export async function ejecutarHerramienta(
 }
 
 /** Instrucciones que se agregan al prompt de QEBooh cuando tiene herramientas. */
-const SECCION_BASE = `
+export const SECCION_BASE = `
 
 === CONSULTAS DE DATOS EN VIVO ===
 
@@ -222,7 +222,7 @@ AGREGAR CIRCUITOS CON EL USUARIO (solo con el formulario abierto):
 - Periodos mensuales y aeropuerto: no se pueden llenar desde el chat; que lo capture en el formulario.`;
 
 /** Demo: como se arma una cotizacion desde el chat (fechas libres, articulo capturado a mano). */
-const SECCION_COTIZACION_DEMO = `=== ARMAR UNA COTIZACION NUEVA CON EL USUARIO ===
+export const SECCION_COTIZACION_DEMO = `=== ARMAR UNA COTIZACION NUEVA CON EL USUARIO ===
 
 Si el usuario quiere hacer una cotizacion nueva ("creame una cotizacion", "quiero una cotizacion para Nimbus"), TU la armas: preparar_solicitud abre el formulario con los datos cargados (y con los circuitos, si ya hay un plan) y el usuario solo revisa y la crea.
 

@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { obtenerUsuario, resolverToken, type UsuarioMcp } from './auth';
-import { herramientas } from './tools';
+import { herramientas as herramientasConsulta } from './tools';
+import { herramientasPrellenado, INSTRUCCION_PRELLENADO } from './prellenado';
 import { autenticarBearer, manejarOAuth, oauthActivo, pedirAutenticacion } from './oauth';
 import { NOTA_ASISTENTE_DEMO } from '../config/demo';
 
@@ -38,9 +39,16 @@ const INSTRUCCIONES_BASE =
   'la búsqueda por texto mezcla clientes; para listar registros de un cliente usa el filtro cuic. Antes de hablar de meses o temporadas ' +
   'convierte las catorcenas con calendario_catorcenas, y haz las cuentas de cualquier plan con calcular_plan en vez de calcular de cabeza. Responde en español.';
 
-const INSTRUCCIONES = NOTA_ASISTENTE_DEMO
-  ? `${INSTRUCCIONES_BASE} En este ambiente, y por encima de lo anterior:\n${NOTA_ASISTENTE_DEMO}`
+// Consulta + prellenado de cotizaciones (las de QEBooh, con enlace en vez de botón).
+const herramientas = [...herramientasConsulta, ...herramientasPrellenado];
+
+const INSTRUCCIONES_CON_PRELLENADO = herramientasPrellenado.length
+  ? `${INSTRUCCIONES_BASE} ${INSTRUCCION_PRELLENADO}`
   : INSTRUCCIONES_BASE;
+
+const INSTRUCCIONES = NOTA_ASISTENTE_DEMO
+  ? `${INSTRUCCIONES_CON_PRELLENADO} En este ambiente, y por encima de lo anterior:\n${NOTA_ASISTENTE_DEMO}`
+  : INSTRUCCIONES_CON_PRELLENADO;
 
 // ---------- límite de peticiones por token ----------
 
