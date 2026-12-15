@@ -21,7 +21,7 @@ export function normalizarModoTarifa(v: unknown): string | null {
 
 /**
  * Recalcula costo y tarifa (promedio de lo reservado) de los circuitos en modo
- * inventario de una propuesta. Las reservas resuelven el id polimórfico
+ * inventario de una propuesta. costo = suma de tarifas × (1 − descuento %) del circuito. Las reservas resuelven el id polimórfico
  * (espacio_inventario primero, luego inventarios).
  */
 export async function sincronizarCostoPorInventario(propuestaId: number): Promise<void> {
@@ -39,7 +39,7 @@ export async function sincronizarCostoPorInventario(propuestaId: number): Promis
             AND COALESCE(r.estatus, '') NOT LIKE '%onific%'
           GROUP BY r.solicitudCaras_id
        ) t ON t.sc_id = sc.id
-        SET sc.costo = COALESCE(t.total, 0),
+        SET sc.costo = ROUND(COALESCE(t.total, 0) * (1 - LEAST(GREATEST(COALESCE(sc.descuento, 0), 0), 100) / 100), 2),
             sc.tarifa_publica = CASE WHEN COALESCE(t.n, 0) > 0 THEN ROUND(t.total / t.n, 2) ELSE 0 END
       WHERE sc.idquote = ? AND sc.modo_tarifa = ?`,
     String(propuestaId),

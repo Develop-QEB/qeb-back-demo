@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { solicitudesController } from '../controllers/solicitudes.controller';
 import { authMiddleware } from '../middleware/auth.middleware';
 import { sincronizarTarifaInventario } from '../middleware/tarifa-inventario.middleware';
+import { postDisponibilidadLista } from '../controllers/tarifa-inventario.controller';
 import { uploadGeneral } from '../middleware/upload.middleware';
 import { disponibilidadController } from '../controllers/disponibilidad.controller';
 
@@ -13,6 +14,7 @@ router.use('/:id', sincronizarTarifaInventario('solicitud'));
 
 // Disponibles por circuito mientras se captura la cotización (switch de disponibilidad)
 router.post('/disponibilidad-preview', disponibilidadController.preview);
+router.post('/disponibilidad-lista', postDisponibilidadLista);
 
 // Evaluar autorización - requiere autenticación para identificar al usuario
 router.post('/evaluar-autorizacion', solicitudesController.evaluarAutorizacion.bind(solicitudesController));

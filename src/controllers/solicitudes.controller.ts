@@ -1,5 +1,6 @@
 import { APP_URL } from '../config/appUrl';
 import { normalizarModoTarifa } from '../services/tarifa-inventario.service';
+import { reservarSelecciones } from '../services/seleccion-circuito.service';
 import { normalizarZona } from '../utils/zonaMapa';
 import { Response } from 'express';
 import prisma from '../utils/prisma';
@@ -2373,6 +2374,7 @@ export class SolicitudesController {
       }
 
       // Use transaction for complex creation with extended timeout
+      const seleccionPorCara = new Map<number, number[]>();
       const result = await prisma.$transaction(async (tx) => {
         // 1. Create solicitud
         const solicitud = await tx.solicitud.create({
@@ -2597,6 +2599,10 @@ export class SolicitudesController {
             );
           }
           createdCaras.push(solicitudCara);
+          // Demo: caras ya elegidas (autoselección o mapa) → se reservan al terminar.
+          if (Array.isArray(cara.inventario_ids)) {
+            seleccionPorCara.set(solicitudCara.id, cara.inventario_ids.map(Number).filter((n: number) => Number.isFinite(n) && n > 0));
+          }
 
           // [APAGADO TEMPORAL 2026-05-07] Auto-reserva circuito digital — el equipo
           // pidió tenerla deshabilitada por un rato. Para reactivar, descomenta
@@ -2675,6 +2681,26 @@ export class SolicitudesController {
         }
       } catch (err) {
         console.error('[audit creación de circuito solicitud.create] fallo:', err);
+      }
+
+      // Demo: "Crear propuesta" (ya no hay vista de cotizaciones). La propuesta
+      // queda visible de una vez y se reservan las caras elegidas por circuito.
+      const crearPropuesta = req.body?.crear_propuesta === true;
+      let seleccionInfo: Awaited<ReturnType<typeof reservarSelecciones>> | undefined;
+      if (crearPropuesta) {
+        try {
+          await prisma.solicitud.update({ where: { id: result.solicitud.id }, data: { status: 'Atendida' } });
+          result.solicitud.status = 'Atendida';
+        } catch (err) {
+          console.error('[create] marcar solicitud atendida falló (no-blocking):', err);
+        }
+      }
+      if (seleccionPorCara.size > 0) {
+        try {
+          seleccionInfo = await reservarSelecciones(result.propuesta.id, result.propuesta.cliente_id, seleccionPorCara);
+        } catch (err) {
+          console.error('[create] reservar selección falló (no-blocking):', err);
+        }
       }
 
       // Verificar caras pendientes de autorización (no debe bloquear la respuesta)
@@ -2760,7 +2786,9 @@ export class SolicitudesController {
         ? (disponibilidadInfo?.atendida
           ? `Disponibilidad creada: propuesta #${result.propuesta.id} con el switch de disponibilidad encendido.`
           : `Disponibilidad creada (propuesta #${result.propuesta.id}). Pasará a Propuestas cuando se autoricen sus circuitos.`)
-        : 'Cotización creada exitosamente';
+        : crearPropuesta
+          ? `Propuesta #${result.propuesta.id} creada${seleccionInfo ? ` con ${seleccionInfo.reduce((n, r) => n + r.reservadas, 0)} caras reservadas` : ''}.`
+          : 'Cotización creada exitosamente';
       if (autorizacionInfo.tienePendientes) {
         const totalPendientes = autorizacionInfo.pendientesDg.length + autorizacionInfo.pendientesDcm.length;
         mensaje = crearDisponibilidad
@@ -2775,6 +2803,7 @@ export class SolicitudesController {
         message: mensaje,
         autorizacion: autorizacionInfo,
         disponibilidad: disponibilidadInfo,
+        seleccion: seleccionInfo,
       });
 
       // Asegurar que solicitud.presupuesto quede sincronizado con la suma real
