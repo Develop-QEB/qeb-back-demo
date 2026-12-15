@@ -12,3 +12,18 @@ UPDATE inventarios SET nivel_socioeconomico =
 -- 5) Spots y duración de las pantallas no vienen en el PDF: 1 espacio, sin duración.
 DELETE e FROM espacio_inventario e JOIN inventarios i ON i.id = e.inventario_id WHERE e.numero_espacio > 1;
 UPDATE inventarios SET total_espacios = 1, tiempo = NULL WHERE total_espacios > 1;
+
+-- 6) Códigos con el nombre del PDF (los landmarks no traen clave) y caras extra
+--    numeradas en vez de letras inventadas. Respaldo previo: _bk1215b_inventarios.
+--    Tamarindos queda como UNA ubicación (antes LM-TAM + LM-TAMF contaban 2).
+UPDATE inventarios SET cto='TAMARINDOS', cara='A',  codigo_unico='TAMARINDOS-A',  codigo='TAMARINDOS-A'  WHERE codigo_unico='LM-TAM-A';
+UPDATE inventarios SET cto='TAMARINDOS', cara='B',  codigo_unico='TAMARINDOS-B',  codigo='TAMARINDOS-B'  WHERE codigo_unico='LM-TAM-B';
+UPDATE inventarios SET cto='TAMARINDOS', cara='C1', codigo_unico='TAMARINDOS-C1', codigo='TAMARINDOS-C1' WHERE codigo_unico='LM-TAMF-C';
+UPDATE inventarios SET cto='TAMARINDOS', cara='C2', codigo_unico='TAMARINDOS-C2', codigo='TAMARINDOS-C2' WHERE codigo_unico='LM-TAMF-D';
+UPDATE inventarios SET cto='SANTA-FE', cara='A', codigo_unico='SANTA-FE-A', codigo='SANTA-FE-A' WHERE codigo_unico='LM-SFE-A';
+UPDATE inventarios SET cto='SANTA-FE', cara='B', codigo_unico='SANTA-FE-B', codigo='SANTA-FE-B' WHERE codigo_unico='LM-SFE-B';
+-- BP-014 (6 caras) y MU-160 (muro triple): A..F / A..C → 1..6 / 1..3
+UPDATE inventarios SET cara = CAST(ASCII(RIGHT(codigo_unico,1)) - 64 AS CHAR),
+       codigo_unico = CONCAT(cto, '-', ASCII(RIGHT(codigo_unico,1)) - 64),
+       codigo       = CONCAT(cto, '-', ASCII(RIGHT(codigo_unico,1)) - 64)
+ WHERE cto IN ('BP-014','MU-160') AND RIGHT(codigo_unico,1) REGEXP '[A-F]';
