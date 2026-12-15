@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { propuestasController } from '../controllers/propuestas.controller';
 import { campanasController } from '../controllers/campanas.controller';
 import { disponibilidadController as disp } from '../controllers/disponibilidad.controller';
+import { audienciaController } from '../controllers/audiencia.controller';
 
 const router = Router();
 
@@ -16,6 +17,8 @@ router.put('/disponibilidad/:token/seleccion', disp.publicSeleccion);
 router.put('/disponibilidad/:token/cantidad', disp.publicCantidad);
 router.post('/disponibilidad/:token/chat', disp.publicChat);
 router.post('/disponibilidad/:token/enviar', disp.publicEnviar);
+// Métricas de audiencia de la selección en vivo del cliente (servicio único)
+router.post('/disponibilidad/:token/audiencia', audienciaController.publicDisponibilidad);
 
 // TEMPORAL: Limpiar artes de prueba (quitar después de desarrollo)
 router.delete('/campanas/:id/limpiar-artes-prueba', campanasController.limpiarArtesPrueba.bind(campanasController));
