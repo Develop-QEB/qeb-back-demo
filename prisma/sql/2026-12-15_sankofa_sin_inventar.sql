@@ -23,7 +23,8 @@ UPDATE inventarios SET cto='TAMARINDOS', cara='C2', codigo_unico='TAMARINDOS-C2'
 UPDATE inventarios SET cto='SANTA-FE', cara='A', codigo_unico='SANTA-FE-A', codigo='SANTA-FE-A' WHERE codigo_unico='LM-SFE-A';
 UPDATE inventarios SET cto='SANTA-FE', cara='B', codigo_unico='SANTA-FE-B', codigo='SANTA-FE-B' WHERE codigo_unico='LM-SFE-B';
 -- BP-014 (6 caras) y MU-160 (muro triple): A..F / A..C → 1..6 / 1..3
-UPDATE inventarios SET cara = CAST(ASCII(RIGHT(codigo_unico,1)) - 64 AS CHAR),
-       codigo_unico = CONCAT(cto, '-', ASCII(RIGHT(codigo_unico,1)) - 64),
-       codigo       = CONCAT(cto, '-', ASCII(RIGHT(codigo_unico,1)) - 64)
+-- (MySQL asigna de izquierda a derecha: primero codigo, que lee la letra vieja)
+UPDATE inventarios SET codigo = CONCAT(cto, '-', ASCII(RIGHT(codigo_unico,1)) - 64),
+       codigo_unico = codigo,
+       cara = SUBSTRING_INDEX(codigo, '-', -1)
  WHERE cto IN ('BP-014','MU-160') AND RIGHT(codigo_unico,1) REGEXP '[A-F]';
