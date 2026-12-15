@@ -1,12 +1,15 @@
 import { Router } from 'express';
 import { solicitudesController } from '../controllers/solicitudes.controller';
 import { authMiddleware } from '../middleware/auth.middleware';
+import { sincronizarTarifaInventario } from '../middleware/tarifa-inventario.middleware';
 import { uploadGeneral } from '../middleware/upload.middleware';
 import { disponibilidadController } from '../controllers/disponibilidad.controller';
 
 const router = Router();
 
 router.use(authMiddleware);
+// Demo: circuitos con tarifa por inventario recalculan su costo tras cada cambio.
+router.use('/:id', sincronizarTarifaInventario('solicitud'));
 
 // Disponibles por circuito mientras se captura la cotización (switch de disponibilidad)
 router.post('/disponibilidad-preview', disponibilidadController.preview);

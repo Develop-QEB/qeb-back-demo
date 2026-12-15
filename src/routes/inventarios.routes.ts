@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { inventariosController } from '../controllers/inventarios.controller';
+import { getArticulosTarifa, getRangoTarifas } from '../controllers/tarifa-inventario.controller';
 import { authMiddleware, roleMiddleware } from '../middleware/auth.middleware';
 
 const router = Router();
@@ -13,6 +14,8 @@ router.get('/', inventariosController.getAll.bind(inventariosController));
 router.get('/download/csv', inventariosController.downloadCSV.bind(inventariosController));
 router.get('/map', inventariosController.getForMap.bind(inventariosController));
 router.get('/disponibles', inventariosController.getDisponibles.bind(inventariosController));
+router.get('/articulos-tarifa', getArticulosTarifa);
+router.get('/rango-tarifas', getRangoTarifas);
 router.get('/categorias-cliente', inventariosController.getCategoriasCliente.bind(inventariosController));
 router.get('/stats', inventariosController.getStats.bind(inventariosController));
 router.get('/tipos', inventariosController.getTipos.bind(inventariosController));
