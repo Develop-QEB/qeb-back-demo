@@ -1,10 +1,13 @@
 import { Router } from 'express';
 import { campanasController } from '../controllers/campanas.controller';
 import { authMiddleware } from '../middleware/auth.middleware';
+import { sincronizarTarifaInventario } from '../middleware/tarifa-inventario.middleware';
 
 const router = Router();
 
 router.use(authMiddleware);
+// Demo: circuitos con tarifa por inventario recalculan su costo tras cada cambio.
+router.use('/:id', sincronizarTarifaInventario('campania'));
 
 // Rutas estáticas (ANTES de /:id para que no las capture el parámetro dinámico)
 router.get('/stats', campanasController.getStats.bind(campanasController));

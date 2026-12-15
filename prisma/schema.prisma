@@ -683,6 +683,9 @@ model solicitudCaras {
   // Zona por mapa: JSON {pines:[{lat,lng,range,name?}]}. NULL = zona por campos.
   // Con zona, `ciudad` (municipios) no filtra: la sustituyen los pines.
   zona_mapa            String?  @db.LongText
+  // Demo: 'inventario' (costo = suma de tarifas de las caras reservadas),
+  // 'articulo' (tarifa fija del catálogo) o NULL (tarifa capturada a mano).
+  modo_tarifa          String?  @db.VarChar(12)
 
   @@index([idquote])
   @@index([inicio_periodo, fin_periodo], map: "idx_periodos")

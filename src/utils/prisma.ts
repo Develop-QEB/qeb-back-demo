@@ -146,6 +146,36 @@ const createPrismaClient = () => {
     }
   }, 30 * 60 * 1000); // 30 min — ~2 pings/hour to stay within Hostinger's 500 conn/hour cap
 
+  // Demo SANKOFA: no existe contraflujo (el inventario solo tiene caras, sin
+  // sentido). Cualquier circuito que se guarde por Prisma pasa sus caras de
+  // contraflujo a flujo, venga de donde venga el reparto (front, bonificación,
+  // QEBooh/MCP). Ver 2026-12-15 en la memoria del demo.
+  client.$use(async (params, next) => {
+    if (params.model === 'solicitudCaras' && ['create', 'update', 'updateMany', 'upsert', 'createMany'].includes(params.action)) {
+      const plegar = (d: Record<string, unknown> | undefined) => {
+        if (!d || typeof d !== 'object' || !('caras_contraflujo' in d)) return;
+        const cc = Number(d.caras_contraflujo) || 0;
+        if (cc > 0) {
+          const cf = Number(d.caras_flujo);
+          // Solo se suma cuando el mismo guardado trae caras_flujo; si no, se
+          // deja en 0 para no pisar el flujo ya guardado.
+          if (Number.isFinite(cf)) d.caras_flujo = cf + cc;
+        }
+        d.caras_contraflujo = 0;
+      };
+      const a = params.args as Record<string, unknown>;
+      if (params.action === 'upsert') {
+        plegar(a.create as Record<string, unknown>);
+        plegar(a.update as Record<string, unknown>);
+      } else if (Array.isArray(a.data)) {
+        (a.data as Record<string, unknown>[]).forEach(plegar);
+      } else {
+        plegar(a.data as Record<string, unknown>);
+      }
+    }
+    return next(params);
+  });
+
   return client;
 };
 

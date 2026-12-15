@@ -1,4 +1,5 @@
 import { APP_URL } from '../config/appUrl';
+import { normalizarModoTarifa } from '../services/tarifa-inventario.service';
 import { normalizarZona } from '../utils/zonaMapa';
 import { Response } from 'express';
 import prisma from '../utils/prisma';
@@ -2585,6 +2586,7 @@ export class SolicitudesController {
               hora_inicio: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_inicio) : null,
               hora_fin: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_fin) : null,
               zona_mapa: normalizarZona(cara.zona_mapa) ?? null,
+              modo_tarifa: normalizarModoTarifa(cara.modo_tarifa),
             },
           });
           // grupo_masivo_id (campo nuevo, escrito por SQL crudo hasta regenerar Prisma client)
@@ -4046,6 +4048,7 @@ export class SolicitudesController {
                 hora_inicio: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_inicio) : null,
                 hora_fin: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_fin) : null,
                 zona_mapa: normalizarZona(cara.zona_mapa),
+                modo_tarifa: cara.modo_tarifa !== undefined ? normalizarModoTarifa(cara.modo_tarifa) : undefined,
               },
             });
             if (cara.grupo_masivo_id) {
@@ -4085,6 +4088,7 @@ export class SolicitudesController {
                 hora_inicio: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_inicio) : null,
                 hora_fin: cara.tipo === 'Digital' ? normalizaHoraHHMM(cara.hora_fin) : null,
                 zona_mapa: normalizarZona(cara.zona_mapa) ?? null,
+                modo_tarifa: normalizarModoTarifa(cara.modo_tarifa),
               },
             });
             // grupo_masivo_id (SQL crudo hasta regenerar Prisma client)

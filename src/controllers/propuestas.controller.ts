@@ -1,4 +1,5 @@
 import { APP_URL } from '../config/appUrl';
+import { normalizarModoTarifa } from '../services/tarifa-inventario.service';
 import { normalizarZona } from '../utils/zonaMapa';
 import { Response } from 'express';
 import prisma from '../utils/prisma';
@@ -1025,6 +1026,7 @@ export class PropuestasController {
           autorizacion_dcm: true,
           hora_inicio: true,
           hora_fin: true,
+          modo_tarifa: true,
         },
       });
 
@@ -5210,6 +5212,7 @@ export class PropuestasController {
               hora_inicio: horaIniUp,
               hora_fin: horaFinUp,
               zona_mapa: normalizarZona(zonaMapaRaw),
+              modo_tarifa: req.body?.modo_tarifa !== undefined ? normalizarModoTarifa(req.body.modo_tarifa) : undefined,
             },
           });
         });
@@ -5592,6 +5595,7 @@ export class PropuestasController {
           hora_inicio: tipo === 'Digital' ? normalizaHoraHHMM(horaInicioRaw) : null,
           hora_fin: tipo === 'Digital' ? normalizaHoraHHMM(horaFinRaw) : null,
           zona_mapa: normalizarZona(zonaMapaCreate) ?? null,
+          modo_tarifa: normalizarModoTarifa(req.body?.modo_tarifa),
         },
       });
 
@@ -5944,6 +5948,7 @@ export class PropuestasController {
               hora_inicio: horaIniBk,
               hora_fin: horaFinBk,
               zona_mapa: normalizarZona(data.zona_mapa),
+              modo_tarifa: data.modo_tarifa !== undefined ? normalizarModoTarifa(data.modo_tarifa) : undefined,
             },
           });
 
