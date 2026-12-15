@@ -1,6 +1,7 @@
 import { APP_URL } from '../config/appUrl';
 import { normalizarModoTarifa } from '../services/tarifa-inventario.service';
 import { reservarSelecciones } from '../services/seleccion-circuito.service';
+import { cache } from '../utils/cache';
 import { normalizarZona } from '../utils/zonaMapa';
 import { Response } from 'express';
 import prisma from '../utils/prisma';
@@ -2779,6 +2780,12 @@ export class SolicitudesController {
         } catch (err) {
           console.error('[create] crear_disponibilidad falló (no-blocking):', err);
         }
+      }
+
+      // La propuesta nueva debe verse ya en Propuestas (el listado cachea 2 min).
+      if (crearPropuesta || crearDisponibilidad) {
+        cache.deletePattern('propuestas:list:');
+        cache.deletePattern('propuestas:stats:');
       }
 
       // Build message with authorization info
