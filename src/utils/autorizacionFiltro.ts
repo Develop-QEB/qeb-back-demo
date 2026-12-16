@@ -125,9 +125,9 @@ export interface PeriodoFiltro {
   fin: Date | string;
 }
 
-/** Rango de fechas del filtro de Periodo del listado (catorcena → fechas; solo año → 1 ene / 31 dic). */
+/** Rango de fechas del filtro de Periodo del listado (catorcena o rango de fechas; solo año → 1 ene / 31 dic). */
 export function periodoDesdeFiltro(
-  catorcenaRango: { inicio: Date; fin: Date } | null | undefined,
+  catorcenaRango: PeriodoFiltro | null | undefined,
   yearInicio?: string | number | null,
   yearFin?: string | number | null,
 ): PeriodoFiltro | null {

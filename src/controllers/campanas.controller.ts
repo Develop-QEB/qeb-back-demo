@@ -51,6 +51,7 @@ import {
   unirCambios,
   type CambiosFechas,
 } from '../utils/autorizacionFiltro';
+import { parseRangoPeriodo, paramsCampaniaEnRango, SQL_CAMPANIA_EN_RANGO } from '../utils/rangoPeriodo';
 import {
   verificarAutorizacionEjecucion,
   cerrarPorEjecucion,
@@ -689,6 +690,8 @@ export class CampanasController {
       const limit = Math.min(parseInt(req.query.limit as string) || 20, 50000);
       const status = req.query.status as string;
       const search = req.query.search as string;
+      // Periodo por fechas (meses o días); tiene prioridad sobre año/catorcena.
+      const rangoPeriodo = parseRangoPeriodo(req.query.fechaInicio, req.query.fechaFin);
       const yearInicio = req.query.yearInicio ? parseInt(req.query.yearInicio as string) : undefined;
       const yearFin = req.query.yearFin ? parseInt(req.query.yearFin as string) : undefined;
       const catorcenaInicio = req.query.catorcenaInicio ? parseInt(req.query.catorcenaInicio as string) : undefined;
@@ -714,7 +717,7 @@ export class CampanasController {
 
       // Caché: misma combinación de usuario+filtros devuelve resultado cacheado (30s)
       const cacheKey = CACHE_KEYS.CAMPANAS_LIST(JSON.stringify({
-        u: req.user?.userId, page, limit, status, search, yearInicio, yearFin, catorcenaInicio, catorcenaFin, tipoPeriodo,
+        u: req.user?.userId, page, limit, status, search, yearInicio, yearFin, catorcenaInicio, catorcenaFin, tipoPeriodo, rangoPeriodo,
         cambioEstatusDesde, cambioEstatusHasta, creacionDesde, creacionHasta, estatusValor, excludeRechazadas,
         autorizacion: autorizacionKeys, includeCambios,
       }));
@@ -794,7 +797,10 @@ export class CampanasController {
       let filterFechaInicio: Date | null = null;
       let filterFechaFin: Date | null = null;
 
-      if (yearInicio && yearFin) {
+      if (rangoPeriodo) {
+        conditions.push(SQL_CAMPANIA_EN_RANGO);
+        params.push(...paramsCampaniaEnRango(rangoPeriodo));
+      } else if (yearInicio && yearFin) {
         if (catorcenaInicio && catorcenaFin) {
           // Fetch filter dates for later inversion recalculation
           const [catIniData, catFinData] = await Promise.all([
@@ -834,7 +840,7 @@ export class CampanasController {
       // circuito en alguno de los estatus pedidos; con filtro de Periodo solo
       // cuentan los circuitos que solapan ese rango.
       const periodoAut = periodoDesdeFiltro(
-        filterFechaInicio && filterFechaFin ? { inicio: filterFechaInicio, fin: filterFechaFin } : null,
+        rangoPeriodo ?? (filterFechaInicio && filterFechaFin ? { inicio: filterFechaInicio, fin: filterFechaFin } : null),
         yearInicio, yearFin,
       );
       if (autorizacionKeys.length > 0) {
@@ -2401,6 +2407,8 @@ export class CampanasController {
     try {
       const status = req.query.status as string;
       const search = req.query.search as string;
+      // Periodo por fechas (meses o días); tiene prioridad sobre año/catorcena.
+      const rangoPeriodo = parseRangoPeriodo(req.query.fechaInicio, req.query.fechaFin);
       const yearInicio = req.query.yearInicio ? parseInt(req.query.yearInicio as string) : undefined;
       const yearFin = req.query.yearFin ? parseInt(req.query.yearFin as string) : undefined;
       const catorcenaInicio = req.query.catorcenaInicio ? parseInt(req.query.catorcenaInicio as string) : undefined;
@@ -2434,7 +2442,7 @@ export class CampanasController {
       const estatusValorLista = parseEstatusValorLista(estatusValor);
 
       const cacheKey = CACHE_KEYS.CAMPANAS_STATS(JSON.stringify({
-        u: userId, status, search, yearInicio, yearFin, catorcenaInicio, catorcenaFin, tipoPeriodo,
+        u: userId, status, search, yearInicio, yearFin, catorcenaInicio, catorcenaFin, tipoPeriodo, rangoPeriodo,
         cambioEstatusDesde, cambioEstatusHasta, creacionDesde, creacionHasta, estatusValor, excludeRechazadas,
         ids: ids ? [...ids].sort((a, b) => a - b) : undefined,
         autorizacion: autorizacionKeys,
@@ -2534,13 +2542,16 @@ export class CampanasController {
         const ex = sqlStatusOAutorizacion('cm.status', statusLista, sqlExisteCaraConAutorizacion(
           autorizacionKeys,
           'ct.id_propuesta',
-          periodoDesdeFiltro(filterFechaInicio && filterFechaFin ? { inicio: filterFechaInicio, fin: filterFechaFin } : null, yearInicio, yearFin),
+          periodoDesdeFiltro(rangoPeriodo ?? (filterFechaInicio && filterFechaFin ? { inicio: filterFechaInicio, fin: filterFechaFin } : null), yearInicio, yearFin),
         ));
         conditions.push(ex.sql);
         params.push(...(ex.params as (string | number)[]));
       }
 
-      if (yearInicio && yearFin) {
+      if (rangoPeriodo) {
+        conditions.push(SQL_CAMPANIA_EN_RANGO);
+        params.push(...paramsCampaniaEnRango(rangoPeriodo));
+      } else if (yearInicio && yearFin) {
         if (catorcenaInicio && catorcenaFin) {
           conditions.push(`
             cm.fecha_inicio <= (SELECT fecha_fin FROM catorcenas WHERE año = ? AND numero_catorcena = ? LIMIT 1)
@@ -3857,6 +3868,8 @@ export class CampanasController {
     try {
       const status = req.query.status as string;
       const search = req.query.search as string;
+      // Periodo por fechas (meses o días); tiene prioridad sobre año/catorcena.
+      const rangoPeriodo = parseRangoPeriodo(req.query.fechaInicio, req.query.fechaFin);
       const yearInicio = req.query.yearInicio ? parseInt(req.query.yearInicio as string) : undefined;
       const yearFin = req.query.yearFin ? parseInt(req.query.yearFin as string) : undefined;
       const catorcenaInicio = req.query.catorcenaInicio ? parseInt(req.query.catorcenaInicio as string) : undefined;
@@ -3894,7 +3907,10 @@ export class CampanasController {
       const searchCondition = await buildCampanaSearchCondition(search, params);
       if (searchCondition) conditions.push(searchCondition);
 
-      if (yearInicio && yearFin) {
+      if (rangoPeriodo) {
+        conditions.push(SQL_CAMPANIA_EN_RANGO);
+        params.push(...paramsCampaniaEnRango(rangoPeriodo));
+      } else if (yearInicio && yearFin) {
         if (catorcenaInicio && catorcenaFin) {
           const [catIniExport, catFinExport] = await Promise.all([
             prisma.catorcenas.findFirst({ where: { a_o: yearInicio, numero_catorcena: catorcenaInicio } }),
@@ -3921,7 +3937,7 @@ export class CampanasController {
         const ex = sqlStatusOAutorizacion('cm.status', statusLista, sqlExisteCaraConAutorizacion(
           autorizacionKeys,
           'ct.id_propuesta',
-          periodoDesdeFiltro(filterFechaInicio && filterFechaFin ? { inicio: filterFechaInicio, fin: filterFechaFin } : null, yearInicio, yearFin),
+          periodoDesdeFiltro(rangoPeriodo ?? (filterFechaInicio && filterFechaFin ? { inicio: filterFechaInicio, fin: filterFechaFin } : null), yearInicio, yearFin),
         ));
         conditions.push(ex.sql);
         params.push(...(ex.params as (string | number)[]));

@@ -48,6 +48,7 @@ import {
   unirCambios,
   type CambiosFechas,
 } from '../utils/autorizacionFiltro';
+import { parseRangoPeriodo, paramsCampaniaEnRango, SQL_CAMPANIA_EN_RANGO } from '../utils/rangoPeriodo';
 import { recalcularPresupuestoSolicitud, recalcularPresupuestoMultiple } from '../services/solicitud-presupuesto.service';
 
 // transporter
@@ -481,6 +482,8 @@ export class PropuestasController {
       const search = req.query.search as string;
       const soloAtendidas = req.query.soloAtendidas === 'true';
       const tipoPeriodo = req.query.tipoPeriodo as string;
+      // Periodo por fechas (meses o días); tiene prioridad sobre año/catorcena.
+      const rangoPeriodo = parseRangoPeriodo(req.query.fechaInicio, req.query.fechaFin);
       const yearInicio = req.query.yearInicio as string;
       const yearFin = req.query.yearFin as string;
       const catorcenaInicio = req.query.catorcenaInicio as string;
@@ -505,7 +508,7 @@ export class PropuestasController {
 
       // Caché: misma combinación usuario+filtros devuelve resultado cacheado (30s)
       const cacheKey = CACHE_KEYS.PROPUESTAS_LIST(JSON.stringify({
-        u: req.user?.userId, page, limit, status, search, soloAtendidas, tipoPeriodo, yearInicio, yearFin, catorcenaInicio, catorcenaFin,
+        u: req.user?.userId, page, limit, status, search, soloAtendidas, tipoPeriodo, yearInicio, yearFin, catorcenaInicio, catorcenaFin, rangoPeriodo,
         cambioEstatusDesde, cambioEstatusHasta, creacionDesde, creacionHasta, estatusValor, excludeRechazadas,
         autorizacion: autorizacionKeys, includeCambios,
       }));
@@ -625,7 +628,10 @@ export class PropuestasController {
       let getAllExtraJoins = '';
       const getAllJoinParams: any[] = [];
 
-      if (yearInicio && yearFin && catorcenaInicio && catorcenaFin) {
+      if (rangoPeriodo) {
+        whereConditions += ` AND ${SQL_CAMPANIA_EN_RANGO}`;
+        params.push(...paramsCampaniaEnRango(rangoPeriodo));
+      } else if (yearInicio && yearFin && catorcenaInicio && catorcenaFin) {
         const catorcenasInicioData = await prisma.catorcenas.findFirst({
           where: { a_o: parseInt(yearInicio), numero_catorcena: parseInt(catorcenaInicio) },
         });
@@ -668,7 +674,7 @@ export class PropuestasController {
       // UN circuito en alguno de los estatus pedidos; con filtro de Periodo
       // solo cuentan los circuitos que solapan ese rango.
       const periodoAut = periodoDesdeFiltro(
-        filterFechaInicio && filterFechaFin ? { inicio: filterFechaInicio, fin: filterFechaFin } : null,
+        rangoPeriodo ?? (filterFechaInicio && filterFechaFin ? { inicio: filterFechaInicio, fin: filterFechaFin } : null),
         yearInicio, yearFin,
       );
       if (autorizacionKeys.length > 0) {
@@ -1751,6 +1757,8 @@ export class PropuestasController {
       const status = req.query.status as string;
       const search = req.query.search as string;
       const tipoPeriodo = req.query.tipoPeriodo as string;
+      // Periodo por fechas (meses o días); tiene prioridad sobre año/catorcena.
+      const rangoPeriodo = parseRangoPeriodo(req.query.fechaInicio, req.query.fechaFin);
       const yearInicio = req.query.yearInicio as string;
       const yearFin = req.query.yearFin as string;
       const catorcenaInicio = req.query.catorcenaInicio as string;
@@ -1773,7 +1781,7 @@ export class PropuestasController {
       const userRol = req.user?.rol || '';
 
       const cacheKey = CACHE_KEYS.PROPUESTAS_STATS(JSON.stringify({
-        u: userId, status, search, tipoPeriodo, yearInicio, yearFin, catorcenaInicio, catorcenaFin,
+        u: userId, status, search, tipoPeriodo, yearInicio, yearFin, catorcenaInicio, catorcenaFin, rangoPeriodo,
         cambioEstatusDesde, cambioEstatusHasta, creacionDesde, creacionHasta, estatusValor, excludeRechazadas,
         autorizacion: autorizacionKeys,
       }));
@@ -1874,7 +1882,10 @@ export class PropuestasController {
       // query de O(N²) a O(N) cuando hay miles de propuestas.
       let statsExtraJoins = '';
       const statsJoinParams: any[] = [];
-      if (yearInicio && yearFin && catorcenaInicio && catorcenaFin) {
+      if (rangoPeriodo) {
+        whereConditions += ` AND ${SQL_CAMPANIA_EN_RANGO}`;
+        statsParams.push(...paramsCampaniaEnRango(rangoPeriodo));
+      } else if (yearInicio && yearFin && catorcenaInicio && catorcenaFin) {
         const [catorcenasInicioData, catorcenasFinData] = await Promise.all([
           prisma.catorcenas.findFirst({ where: { a_o: parseInt(yearInicio), numero_catorcena: parseInt(catorcenaInicio) } }),
           prisma.catorcenas.findFirst({ where: { a_o: parseInt(yearFin), numero_catorcena: parseInt(catorcenaFin) } }),
@@ -1928,7 +1939,7 @@ export class PropuestasController {
           ]);
           if (ci && cf) catRango = { inicio: ci.fecha_inicio, fin: cf.fecha_fin };
         }
-        const ex = sqlStatusOAutorizacion('pr.status', statusLista, sqlExisteCaraConAutorizacion(autorizacionKeys, 'pr.id', periodoDesdeFiltro(catRango, yearInicio, yearFin)));
+        const ex = sqlStatusOAutorizacion('pr.status', statusLista, sqlExisteCaraConAutorizacion(autorizacionKeys, 'pr.id', periodoDesdeFiltro(rangoPeriodo ?? catRango, yearInicio, yearFin)));
         whereConditions += ` AND ${ex.sql}`;
         statsParams.push(...ex.params);
       }
@@ -2873,6 +2884,8 @@ export class PropuestasController {
       const status = req.query.status as string;
       const search = req.query.search as string;
       const tipoPeriodo = req.query.tipoPeriodo as string;
+      // Periodo por fechas (meses o días); tiene prioridad sobre año/catorcena.
+      const rangoPeriodo = parseRangoPeriodo(req.query.fechaInicio, req.query.fechaFin);
       const yearInicio = req.query.yearInicio as string;
       const yearFin = req.query.yearFin as string;
       const catorcenaInicio = req.query.catorcenaInicio as string;
@@ -2954,7 +2967,10 @@ export class PropuestasController {
           whereConditions += ` AND (${orClauses.join(' OR ')})`;
         }
       }
-      if (yearInicio && yearFin && catorcenaInicio && catorcenaFin) {
+      if (rangoPeriodo) {
+        whereConditions += ` AND ${SQL_CAMPANIA_EN_RANGO}`;
+        params.push(...paramsCampaniaEnRango(rangoPeriodo));
+      } else if (yearInicio && yearFin && catorcenaInicio && catorcenaFin) {
         whereConditions += ` AND cm.fecha_inicio <= (SELECT fecha_fin FROM catorcenas WHERE año = ? AND numero_catorcena = ? LIMIT 1) AND cm.fecha_fin >= (SELECT fecha_inicio FROM catorcenas WHERE año = ? AND numero_catorcena = ? LIMIT 1)`;
         params.push(yearFin, catorcenaFin, yearInicio, catorcenaInicio);
       } else if (yearInicio && yearFin) {
@@ -3007,7 +3023,7 @@ export class PropuestasController {
           ]);
           if (ci && cf) catRango = { inicio: ci.fecha_inicio, fin: cf.fecha_fin };
         }
-        const ex = sqlStatusOAutorizacion('pr.status', statusLista, sqlExisteCaraConAutorizacion(autorizacionKeys, 'pr.id', periodoDesdeFiltro(catRango, yearInicio, yearFin)));
+        const ex = sqlStatusOAutorizacion('pr.status', statusLista, sqlExisteCaraConAutorizacion(autorizacionKeys, 'pr.id', periodoDesdeFiltro(rangoPeriodo ?? catRango, yearInicio, yearFin)));
         whereConditions += ` AND ${ex.sql}`;
         params.push(...ex.params);
       }
