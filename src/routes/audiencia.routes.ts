@@ -9,6 +9,8 @@ const router = Router();
 router.use(authMiddleware);
 
 router.post('/calcular', c.calcular);
+router.get('/dashboard', c.dashboard);
+router.post('/carga', c.carga);
 router.get('/config', c.getConfig);
 router.put('/config', c.putConfig);
 router.get('/propuesta/:id/visibilidad', c.getVisibilidad);

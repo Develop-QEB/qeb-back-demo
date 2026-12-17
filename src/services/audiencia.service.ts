@@ -117,6 +117,7 @@ export interface ResultadoAudiencia {
   por_plaza: GrupoAudiencia[];
   por_circuito: GrupoAudiencia[];
   por_formato: GrupoAudiencia[];
+  por_tipo?: GrupoAudiencia[];
   por_cara: CaraAudiencia[];
   periodo_base: PeriodoBase;
   tratamiento_ubicacion: TratamientoUbicacion;
@@ -361,6 +362,11 @@ export async function calcularAudiencia(entradas: EntradaCara[], cfgIn?: ConfigA
       ? agrupar(conInv, (l) => [String(l.e.circuito_id ?? 'sin'), l.e.circuito || (l.e.circuito_id ? `Circuito ${l.e.circuito_id}` : 'Sin circuito')], cfg, carasUbic)
       : [],
     por_formato: agrupar(conInv, (l) => [(l.inv!.mueble || 'Sin formato').toUpperCase(), (l.inv!.mueble || 'Sin formato').toUpperCase()], cfg, carasUbic),
+    por_tipo: agrupar(conInv, (l) => {
+      const t = (l.inv!.tradicional_digital || '').trim();
+      const n = t ? t.charAt(0).toUpperCase() + t.slice(1).toLowerCase() : 'Sin tipo';
+      return [n, n];
+    }, cfg, carasUbic),
     por_cara,
     periodo_base: cfg.periodo_base,
     tratamiento_ubicacion: cfg.tratamiento_ubicacion,
@@ -435,4 +441,177 @@ export async function calcularAudienciaRegistro(tipo: TipoRegistro, id: number):
   const entradas = await entradasDePropuesta(propuestaId, soloVendido);
   if (!entradas.length) return vacio(cfg, soloVendido ? 'Sin inventario vendido' : 'Sin inventario reservado');
   return calcularAudiencia(entradas, cfg);
+}
+
+// ─── Dashboard de inventarios ─────────────────────────────────────────────────
+
+export interface FiltrosDashboardAudiencia {
+  estados: string[]; ciudades: string[]; formatos: string[]; nses: string[]; tipos: string[];
+}
+
+export interface RankingUbicacion {
+  ubicacion: string;
+  plaza: string | null;
+  formato: string | null;
+  caras: number;
+  impactos: number | null;
+  alcance: number | null;
+  frecuencia: number | null;
+}
+
+/**
+ * Audiencia del inventario para el dashboard: las cifras del operador en su
+ * periodo base (sin prorrateo: no hay reserva), con el mismo servicio único.
+ * Cobertura = caras con dato / caras totales. Ranking por ubicación.
+ */
+export async function audienciaDashboard(f: FiltrosDashboardAudiencia): Promise<ResultadoAudiencia & { ranking: RankingUbicacion[] }> {
+  const where: string[] = [];
+  const params: unknown[] = [];
+  const en = (col: string, vals: string[]) => {
+    if (!vals.length) return;
+    where.push(`${col} IN (${vals.map(() => '?').join(',')})`);
+    params.push(...vals);
+  };
+  en('estado', f.estados);
+  en('plaza', f.ciudades);
+  en('nivel_socioeconomico', f.nses);
+  en('tradicional_digital', f.tipos);
+  if (f.formatos.length) {
+    const ph = f.formatos.map(() => '?').join(',');
+    where.push(`(mueble IN (${ph}) OR tipo_de_mueble IN (${ph}))`);
+    params.push(...f.formatos, ...f.formatos);
+  }
+  const rows = await prisma.$queryRawUnsafe<Array<{ id: number }>>(
+    `SELECT id FROM inventarios ${where.length ? `WHERE ${where.join(' AND ')}` : ''}`, ...params,
+  );
+  const r = await calcularAudiencia(rows.map((x) => ({ inventario_id: Number(x.id) })));
+
+  // Ranking por ubicación: la cara "contada" lleva la cifra de su ubicación.
+  const inv = await cargarInventario(rows.map((x) => Number(x.id)));
+  const porUbic = new Map<string, RankingUbicacion>();
+  for (const c of r.por_cara) {
+    const i = inv.get(c.inventario_id);
+    if (!i) continue;
+    const u = ubicacionDe(i);
+    let g = porUbic.get(u);
+    if (!g) {
+      g = { ubicacion: u, plaza: i.plaza, formato: i.mueble, caras: 0, impactos: null, alcance: null, frecuencia: null };
+      porUbic.set(u, g);
+    }
+    g.caras += 1;
+    if (c.contada) {
+      if (c.impactos != null) g.impactos = (g.impactos ?? 0) + c.impactos;
+      if (c.alcance != null) g.alcance = (g.alcance ?? 0) + c.alcance;
+    }
+  }
+  const ranking = [...porUbic.values()]
+    .map((g) => ({ ...g, frecuencia: g.impactos != null && g.alcance ? Math.round((g.impactos / g.alcance) * 100) / 100 : null }))
+    .filter((g) => g.impactos != null)
+    .sort((a, b) => (b.impactos ?? 0) - (a.impactos ?? 0));
+  return { ...r, ranking };
+}
+
+// ─── Carga masiva por Excel (por Código Único) ────────────────────────────────
+
+/** Normaliza un código para cruzar: mayúsculas, sin acentos, separadores → '-'. */
+export function normalizarCodigo(v: unknown): string {
+  return String(v ?? '')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[\s_./]+/g, '-')
+    .replace(/[^A-Z0-9-]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+export interface FilaCargaAudiencia {
+  codigo: string;
+  impactos?: number | null;
+  alcance?: number | null;
+  frecuencia?: number | null;
+  nivel?: string | null;
+}
+
+export interface ResultadoCargaAudiencia {
+  aplicado: boolean;
+  filas: number;
+  caras_actualizadas: number;
+  detalle: Array<{
+    fila: number; codigo: string; estado: 'ok' | 'no_encontrado' | 'invalido' | 'duplicado';
+    caras: string[]; impactos: number | null; alcance: number | null; frecuencia: number | null; nivel: 'cara' | 'ubicacion' | null;
+    antes?: { impactos: number | null; alcance: number | null } | null; motivo?: string;
+  }>;
+}
+
+const numCarga = (v: unknown): number | null => {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(String(v).replace(/[,\s$]/g, ''));
+  return Number.isFinite(n) && n >= 0 ? n : NaN;
+};
+
+/**
+ * Cruza las filas del Excel con el inventario por Código Único normalizado.
+ * Si el código es el de una ubicación (cto) se aplica a todas sus caras con
+ * nivel "ubicacion". Con aplicar=false solo regresa la vista previa.
+ */
+export async function cargarAudienciaExcel(filas: FilaCargaAudiencia[], fuente: string, aplicar: boolean): Promise<ResultadoCargaAudiencia> {
+  const inv = await prisma.$queryRawUnsafe<Array<{ id: number; codigo_unico: string | null; cto: string | null; aud_impactos: number | null; aud_alcance: number | null; aud_nivel: string | null }>>(
+    'SELECT id, codigo_unico, cto, aud_impactos, aud_alcance, aud_nivel FROM inventarios',
+  );
+  const porCodigo = new Map<string, typeof inv>();
+  const porCto = new Map<string, typeof inv>();
+  for (const i of inv) {
+    const c = normalizarCodigo(i.codigo_unico);
+    if (c) porCodigo.set(c, [...(porCodigo.get(c) || []), i]);
+    const u = normalizarCodigo(i.cto);
+    if (u) porCto.set(u, [...(porCto.get(u) || []), i]);
+  }
+
+  const vistos = new Set<string>();
+  const detalle: ResultadoCargaAudiencia['detalle'] = [];
+  const updates: Array<{ ids: number[]; imp: number | null; alc: number | null; frec: number | null; nivel: 'cara' | 'ubicacion' }> = [];
+
+  filas.forEach((f, idx) => {
+    const codigo = normalizarCodigo(f.codigo);
+    const imp = numCarga(f.impactos);
+    const alc = numCarga(f.alcance);
+    let frec = numCarga(f.frecuencia);
+    const base = { fila: idx + 2, codigo: codigo || String(f.codigo ?? ''), caras: [] as string[], impactos: null, alcance: null, frecuencia: null, nivel: null };
+    if (!codigo) { detalle.push({ ...base, estado: 'invalido', motivo: 'Sin Código Único' }); return; }
+    if ([imp, alc, frec].some((n) => Number.isNaN(n))) { detalle.push({ ...base, estado: 'invalido', motivo: 'Cifra no numérica o negativa' }); return; }
+    if (imp == null && alc == null) { detalle.push({ ...base, estado: 'invalido', motivo: 'Sin impactos ni alcance' }); return; }
+    if (vistos.has(codigo)) { detalle.push({ ...base, estado: 'duplicado', motivo: 'Código repetido en el archivo (se usa la primera fila)' }); return; }
+    vistos.add(codigo);
+
+    const pidioNivel = normalizarCodigo(f.nivel).startsWith('UBIC') ? 'ubicacion' : normalizarCodigo(f.nivel).startsWith('CARA') ? 'cara' : null;
+    let caras = porCodigo.get(codigo);
+    // Sin nivel en el archivo: se respeta el que ya tiene la cara (si hoy es por
+    // ubicación, la cifra va a toda su ubicación para no contar dos veces).
+    let nivel: 'cara' | 'ubicacion' = pidioNivel || (caras?.[0]?.aud_nivel === 'ubicacion' ? 'ubicacion' : 'cara');
+    if (!caras && porCto.has(codigo)) { caras = porCto.get(codigo); nivel = pidioNivel || 'ubicacion'; }
+    if (!caras || !caras.length) { detalle.push({ ...base, estado: 'no_encontrado', motivo: 'No existe en el inventario' }); return; }
+    // Nivel ubicación pedido sobre una cara: se aplica a toda su ubicación.
+    if (nivel === 'ubicacion' && caras.length === 1 && caras[0].cto) {
+      caras = porCto.get(normalizarCodigo(caras[0].cto)) || caras;
+    }
+    if (frec == null && imp != null && alc) frec = Math.round((imp / alc) * 100) / 100;
+    const a = caras[0];
+    detalle.push({
+      ...base, estado: 'ok', caras: caras.map((c) => c.codigo_unico || String(c.id)),
+      impactos: imp, alcance: alc, frecuencia: frec, nivel,
+      antes: { impactos: a.aud_impactos != null ? Number(a.aud_impactos) : null, alcance: a.aud_alcance != null ? Number(a.aud_alcance) : null },
+    });
+    updates.push({ ids: caras.map((c) => Number(c.id)), imp: imp != null ? Math.round(imp) : null, alc: alc != null ? Math.round(alc) : null, frec, nivel });
+  });
+
+  let actualizadas = 0;
+  if (aplicar && updates.length) {
+    await prisma.$transaction(updates.map((u) => prisma.$executeRawUnsafe(
+      `UPDATE inventarios SET aud_impactos = ?, aud_alcance = ?, aud_frecuencia = ?, aud_nivel = ?, aud_fuente = ?, aud_actualizado = CURDATE()
+        WHERE id IN (${u.ids.map(() => '?').join(',')})`,
+      u.imp, u.alc, u.frec, u.nivel, fuente.slice(0, 120), ...u.ids,
+    )));
+    actualizadas = updates.reduce((n, u) => n + u.ids.length, 0);
+  }
+  return { aplicado: aplicar && updates.length > 0, filas: filas.length, caras_actualizadas: actualizadas, detalle };
 }

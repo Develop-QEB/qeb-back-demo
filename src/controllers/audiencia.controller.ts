@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import prisma from '../utils/prisma';
 import { AuthRequest } from '../types';
 import {
-  calcularAudiencia, calcularAudienciaRegistro, getConfigAudiencia, mostrarAudienciaPropuesta,
+  audienciaDashboard, cargarAudienciaExcel, calcularAudiencia, calcularAudienciaRegistro, getConfigAudiencia, mostrarAudienciaPropuesta,
   setMostrarAudienciaPropuesta, EntradaCara, TipoRegistro, PeriodoBase, TratamientoUbicacion,
 } from '../services/audiencia.service';
 import { getConfigPorToken } from '../services/disponibilidad.service';
@@ -28,7 +28,48 @@ function leerCaras(raw: unknown): EntradaCara[] | null {
   }));
 }
 
+const multi = (raw: unknown): string[] =>
+  (Array.isArray(raw) ? raw : raw != null ? String(raw).split(',') : []).map((v) => String(v).trim()).filter(Boolean);
+
 export const audienciaController = {
+  /**
+   * POST /audiencia/carga — carga masiva por Excel (el front lee el archivo).
+   * Body: { filas: [{ codigo, impactos, alcance, frecuencia?, nivel? }], fuente, aplicar }
+   * aplicar=false → solo vista previa del cruce.
+   */
+  async carga(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const { filas, fuente, aplicar } = req.body || {};
+      if (!Array.isArray(filas) || !filas.length) return err(res, 400, 'El archivo no trae filas');
+      if (filas.length > MAX_CARAS) return err(res, 400, `Máximo ${MAX_CARAS} filas por archivo`);
+      const f = String(fuente || '').trim();
+      if (aplicar && !f) return err(res, 400, 'Indica la fuente de las métricas');
+      const data = await cargarAudienciaExcel(filas, f, !!aplicar);
+      if (data.aplicado) {
+        const { cache } = await import('../utils/cache');
+        cache.deletePattern('dashboard');
+      }
+      res.json({ success: true, data });
+    } catch (e) {
+      console.error('[audiencia] carga', e);
+      err(res, 500, 'No se pudo procesar la carga de métricas');
+    }
+  },
+
+  /** GET /audiencia/dashboard — audiencia del inventario (filtros del dashboard). */
+  async dashboard(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const data = await audienciaDashboard({
+        estados: multi(req.query.estado), ciudades: multi(req.query.ciudad), formatos: multi(req.query.formato),
+        nses: multi(req.query.nse), tipos: multi(req.query.tipo),
+      });
+      res.json({ success: true, data });
+    } catch (e) {
+      console.error('[audiencia] dashboard', e);
+      err(res, 500, 'No se pudieron calcular las métricas del inventario');
+    }
+  },
+
   /**
    * POST /audiencia/calcular — servicio único.
    * Body: { caras: [{ inventario_id, inicio, fin, spots?, hora_inicio?, hora_fin?, circuito_id?, circuito? }] }
