@@ -55,12 +55,6 @@ async function propuestaViva(id: number) {
   return prisma.propuesta.findFirst({ where: { id, deleted_at: null } });
 }
 
-async function contarReservasActivas(propuestaId: number): Promise<number> {
-  const caras = await prisma.solicitudCaras.findMany({ where: { idquote: String(propuestaId) }, select: { id: true } });
-  if (!caras.length) return 0;
-  return prisma.reservas.count({ where: { deleted_at: null, solicitudCaras_id: { in: caras.map((c) => c.id) } } });
-}
-
 /** Marca interna en `datos`: la propuesta muestra métricas de audiencia. */
 const AUDIENCIA = '__audiencia';
 
@@ -291,21 +285,20 @@ export const disponibilidadController = {
       if (origen === 'directo' || origen === 'cotizacion') data.origen = origen;
 
       if (typeof activo === 'boolean' && activo !== !!actual?.activo) {
+        // El switch se prende y se apaga libremente: las reservas que ya tenga la
+        // propuesta (a mano o elegidas por el cliente) se conservan siempre. Solo
+        // cambia cómo se manejan: encendido, el cliente las ve marcadas y puede
+        // completarlas o cambiarlas; apagado, se gestionan a mano con "Asignar inventario".
         if (activo) {
-          const n = await contarReservasActivas(id);
-          // En una campaña lo ya vendido se queda: el cliente lo ve marcado y completa lo que falta.
-          if (n > 0 && !ctx.campania) {
-            return err(res, 409, `La propuesta ya tiene ${n} reserva(s) hechas a mano. Quítalas antes de encender el switch de disponibilidad.`);
-          }
           data.activo = true;
           data.estado = 'borrador';
+          data.enviada_at = null;
+          data.seleccion_at = null;
         } else {
-          if (actual?.estado === 'seleccion_recibida' || actual?.seleccion_at) {
-            return err(res, 409, 'La selección del cliente ya llegó a la propuesta: el switch ya no se puede apagar. Gestiona las reservas como siempre.');
-          }
           data.activo = false;
           data.estado = 'borrador';
           data.enviada_at = null;
+          data.seleccion_at = null;
           await prisma.propuesta_disponibilidad_sel.deleteMany({ where: { propuesta_id: id } });
           await prisma.propuesta_disponibilidad_cant.deleteMany({ where: { propuesta_id: id } });
         }
@@ -316,7 +309,8 @@ export const disponibilidadController = {
         : await prisma.propuesta_disponibilidad.create({
           data: { propuesta_id: id, token: nuevoToken(), created_by: req.user?.userId ?? null, ...data },
         });
-      if (data.activo === true && ctx.campania) await sembrarSeleccion(id);
+      // Lo ya reservado aparece marcado en la vista del cliente.
+      if (data.activo === true) await sembrarSeleccion(id);
       emitirCambio(id, config.token, 'config');
       res.json({ success: true, data: config });
     } catch (e) {
