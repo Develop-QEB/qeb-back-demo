@@ -42,7 +42,7 @@ export async function solicitar(req: AuthRequest, res: Response): Promise<void> 
     const actor = actorFromReq(req);
     if (!actor) { res.status(401).json({ success: false, error: 'No autenticado' }); return; }
     if (!puedeSolicitarDesposteo(req.user?.rol)) {
-      res.status(403).json({ success: false, error: 'Rol no autorizado para solicitar desposteo' });
+      res.status(403).json({ success: false, error: 'Rol no autorizado para solicitar la cancelación de facturado' });
       return;
     }
     const { campania_id, aps, nota } = req.body as { campania_id?: unknown; aps?: unknown; nota?: unknown };
@@ -202,7 +202,7 @@ export async function estadosAps(req: AuthRequest, res: Response): Promise<void>
     res.json({ success: true, data: d });
   } catch (error) {
     console.error('Error estados-aps desposteo:', error);
-    const message = error instanceof Error ? error.message : 'Error al obtener estados de APS';
+    const message = error instanceof Error ? error.message : 'Error al obtener estados de ODC';
     res.status(500).json({ success: false, error: message });
   }
 }
@@ -218,7 +218,7 @@ export async function apsDetalle(req: AuthRequest, res: Response): Promise<void>
     if (!Number.isFinite(campaniaId) || campaniaId <= 0) { res.status(400).json({ success: false, error: 'campania_id requerido' }); return; }
     if (!Number.isFinite(apsNum) || apsNum <= 0) { res.status(400).json({ success: false, error: 'aps requerido' }); return; }
     const d = await armarDesgloseAps(campaniaId, apsNum);
-    if (!d) { res.status(404).json({ success: false, error: 'APS no encontrado' }); return; }
+    if (!d) { res.status(404).json({ success: false, error: 'ODC no encontrada' }); return; }
     res.json({ success: true, data: d });
   } catch (error) {
     console.error('Error aps-detalle desposteo:', error);

@@ -693,7 +693,7 @@ const detalleCampana: HerramientaMcp = {
   name: 'detalle_campana',
   title: 'Detalle de campaña',
   description:
-    'Abre una campaña por su ID: datos generales (cliente, marca, asesor, asignados, periodo, APS, notas) y el desglose de sus circuitos ' +
+    'Abre una campaña por su ID: datos generales (cliente, marca, asesor, asignados, periodo, ODC, notas) y el desglose de sus circuitos ' +
     '(artículo, formato, plaza, ciudades, catorcena, caras de renta y bonificadas, flujo/contraflujo, tarifa e importe), con totales y ' +
     'Las unidades de impresión (artículos IM-) no cuentan como caras: van aparte en unidades_impresion e importe_impresion. importe_total ya es importe_renta + importe_impresion: no lo vuelvas a sumar. ' +
     'subtotales por catorcena. Úsala para preguntas sobre una campaña concreta. Si solo tienes el nombre, primero usa buscar_campanas.',
@@ -886,8 +886,8 @@ const artesCampana: HerramientaMcp = {
   title: 'Gestor de artes de una campaña',
   description:
     'Estado del gestor de artes (Tareas de Seguimiento) de una campaña. IMPORTANTE para leerlo: el gestor solo muestra las caras que ya ' +
-    'tienen APS asignado; las caras de la campaña sin APS todavía no aparecen en él (no es un error ni faltan). "cobertura" dice, por ' +
-    'catorcena, cuántas caras planeó la campaña, cuántas ya están en el gestor y cuántas esperan APS. Dentro del gestor cada cara ' +
+    'tienen ODC asignada; las caras de la campaña sin ODC todavía no aparecen en él (no es un error ni faltan). "cobertura" dice, por ' +
+    'catorcena, cuántas caras planeó la campaña, cuántas ya están en el gestor y cuántas esperan ODC. Dentro del gestor cada cara ' +
     'avanza por etapas: sin arte → con arte (en revisión, aprobado o rechazado) → instalación → testigo. Devuelve además el estado de ' +
     'los artes, la instalación (caras en tarea de instalación, instaladas y con testigo real) y las tareas de la campaña: las pendientes ' +
     'que alguien debe atender (con responsable, asignado, fecha límite y si está vencida) separadas de los avisos informativos. ' +
@@ -958,7 +958,7 @@ const artesCampana: HerramientaMcp = {
       const estado =
         enGestor > 0 && esperanAps === 0 && (planeadas === undefined || enGestor >= planeadas) ? 'completa en el gestor'
           : enGestor > 0 ? 'parcial en el gestor'
-            : esperanAps > 0 ? 'reservada, sin APS: aún no aparece en el gestor'
+            : esperanAps > 0 ? 'reservada, sin ODC: aún no aparece en el gestor'
               : 'sin caras reservadas';
       return { catorcena: k, caras_planeadas: planeadas, en_gestor: enGestor, reservadas_sin_aps: esperanAps || undefined, estado };
     });
@@ -1048,8 +1048,8 @@ const artesCampana: HerramientaMcp = {
           ? 'La campaña está "finalizada" pero su fecha de fin (' + finCampana + ') aún no llega: tiene periodos vigentes o futuros. Suele pasar cuando se le agrega un periodo después de que el sistema la finalizó; el estatus no se reabre solo y hay que revisarlo en QEB.'
           : undefined,
       como_leer:
-        'El gestor solo incluye caras con APS asignado. Las caras de "reservadas_sin_aps" y las catorcenas de "catorcenas_fuera_del_gestor" ' +
-        'todavía no aparecen en ninguna pestaña del gestor: entrarán cuando se les asigne APS. Las cifras de artes e instalación son solo de caras que ya están en el gestor.',
+        'El gestor solo incluye caras con ODC asignada. Las caras de "reservadas_sin_aps" y las catorcenas de "catorcenas_fuera_del_gestor" ' +
+        'todavía no aparecen en ninguna pestaña del gestor: entrarán cuando se les asigne ODC. Las cifras de artes e instalación son solo de caras que ya están en el gestor.',
       cobertura: {
         caras_planeadas: esMensual || !circ ? undefined : Object.values(planPorCat).reduce((s, n) => s + n, 0),
         caras_en_gestor: sumaCaras(conArte) + sumaCaras(sinArte),
@@ -1169,7 +1169,7 @@ const GLOSARIO_TAREAS = {
     'Filtro Autorización Eliminación': 'El Gerente Comercial valida la eliminación de un circuito de campaña.',
     'Autorización Eliminación': 'Dirección autoriza o rechaza eliminar un circuito de campaña.',
     'Rechazo Eliminación': 'AVISO: se rechazó la eliminación del circuito.',
-    'Filtro Desposteo': 'El Gerente Comercial filtra una solicitud de desposteo (cancelar un APS).',
+    'Filtro Desposteo': 'El Gerente Comercial filtra una solicitud de desposteo (cancelar una ODC).',
     'Autorización Desposteo': 'Facturación autoriza el desposteo antes de que TI lo ejecute.',
     'Revisión de artes': 'El analista la crea y Diseño la resuelve: aprobar o rechazar los artes.',
     Correccion: 'Para el analista cuando Diseño rechaza un arte: corregir y volver a subir.',
@@ -1253,7 +1253,7 @@ const GLOSARIO_AUTORIZACIONES = {
     atender_la_solicitud: 'No se puede atender con circuitos pendientes, rechazados o en corrección.',
     reservar_inventario: 'No se puede asignar inventario a un circuito pendiente.',
     pase_a_ventas: 'No se puede poner "Pase a ventas" ni aprobar la propuesta con circuitos pendientes, rechazados o en corrección.',
-    asignar_aps: 'No se puede asignar APS a un circuito que no esté aprobado.',
+    asignar_aps: 'No se puede asignar ODC a un circuito que no esté aprobado.',
     rechazar_o_cancelar: 'Con circuitos pendientes tampoco se puede rechazar ni cancelar: primero hay que resolver la autorización.',
   },
 };
@@ -1266,7 +1266,7 @@ const glosario: HerramientaMcp = {
     'tarea y cómo se relaciona con el estatus de la propuesta o campaña, y la diferencia entre responsable y asignado. tema "inventario": ' +
     'qué es cada campo de una cara (espacios/spots, circuito digital, cara, sentido, isla), los estatus y por qué dos caras del mismo mueble ' +
     'pueden diferir. tema "autorizaciones": qué son DG y DCM, qué circuitos requieren autorización, sus estados y qué bloquean (atender, ' +
-    'reservar, pase a ventas, APS). Úsalo antes de interpretar tareas, inventario o autorizaciones, o cuando pregunten "qué significa" algo.',
+    'reservar, pase a ventas, ODC). Úsalo antes de interpretar tareas, inventario o autorizaciones, o cuando pregunten "qué significa" algo.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -1983,7 +1983,7 @@ function leerDetalles(crudo: unknown): { usuario?: string; cambios?: Fila[]; det
   if (d.motivo) partes.push(`Motivo: ${texto(d.motivo, 200)}`);
   if (d.comentario) partes.push(`Comentario: ${texto(d.comentario, 200)}`);
   if (d.comentarioPreview) partes.push(`"${texto(d.comentarioPreview, 200)}"`);
-  if (Array.isArray(d.apsPosteados) && d.apsPosteados.length) partes.push(`APS: ${d.apsPosteados.slice(0, 10).join(', ')}`);
+  if (Array.isArray(d.apsPosteados) && d.apsPosteados.length) partes.push(`ODC: ${d.apsPosteados.slice(0, 10).join(', ')}`);
   if (Array.isArray(d.cambios) && d.cambios.length > 12) partes.push(`(${d.cambios.length - 12} cambio(s) más)`);
 
   return {
@@ -1998,7 +1998,7 @@ const historial: HerramientaMcp = {
   title: 'Historial de un registro',
   description:
     'Línea de tiempo de una solicitud, propuesta o campaña: quién hizo qué y cuándo. Incluye cambios de estatus, altas, cambios y ' +
-    'bajas de circuitos (con el valor de antes y después), solicitudes y resoluciones de autorización (DG/DCM), reservas, APS, artes y ' +
+    'bajas de circuitos (con el valor de antes y después), solicitudes y resoluciones de autorización (DG/DCM), reservas, ODC, artes y ' +
     'comentarios. Una solicitud, su propuesta y su campaña comparten el mismo historial; cada entrada dice en qué etapa ocurrió. ' +
     'Úsala para "qué le cambiaron", "quién la aprobó", "cuándo pasó a tal estatus" o "por qué bajó la inversión". ' +
     `Devuelve ${HISTORIAL_POR_PAGINA} entradas por página, de la más reciente a la más antigua; con categoria o etapa se acota.`,

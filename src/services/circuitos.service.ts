@@ -452,7 +452,7 @@ export async function liberarReservasCircuitoPorEdicion(
     where: { solicitudCaras_id: { in: caraIds }, deleted_at: null, APS: { gt: 0 } },
   });
   if (conAPS > 0) {
-    throw new Error(`No se puede cambiar el ${motivo}: el circuito tiene APS asignado.`);
+    throw new Error(`No se puede cambiar el ${motivo}: el circuito tiene ODC asignada.`);
   }
 
   const liberadas = await tx.reservas.count({

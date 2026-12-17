@@ -96,7 +96,11 @@ export const ETAPAS: Regla[] = [
       ...tipoEs('Campaña', 'campana', 'Desposteo', 'Instalación'),
       ...tipoEmpieza('Arte'),
       ...tipoContiene('campaña'),              // autorizacion_*_campana
-      ...accionContiene('post aps', 'de aps', 'aps pre', ' aps ', 'a sap', 'desposteo'),
+      ...accionContiene(
+        'post odc', 'de odc', 'odc pre', ' odc ', 'facturado en campaña', 'cancelación de facturado',
+        // Registros anteriores a los nombres ODC y Facturado.
+        'post aps', 'de aps', 'aps pre', ' aps ', 'a sap', 'desposteo',
+      ),
     ],
   },
   {
@@ -137,16 +141,20 @@ export const MODULOS: Regla[] = [
     patrones: accionContiene('prueba de color'),
   },
   {
-    value: 'desposteo', label: 'Desposteo', grupo: 'Operaciones',
-    patrones: [...tipoEs('Desposteo'), ...accionContiene('desposteo')],
+    value: 'desposteo', label: 'Cancelación de facturado', grupo: 'Operaciones',
+    patrones: [...tipoEs('Desposteo'), ...accionContiene('desposteo', 'cancelación de facturado')],
   },
   {
-    value: 'aps', label: 'APS', grupo: 'Operaciones',
+    value: 'aps', label: 'ODC', grupo: 'Operaciones',
     // Nada de contains 'aps' a secas: pegaria en nombres de circuito como
     // "CHIAPAS-12". Solo las frases reales: 'POST APS a SAP', 'Cancelar POST
     // APS', 'Remoción de APS', 'Asignación/Cancelar APS Pre Factura',
     // 'POST a SAP en campaña', 'desposteo APS 123'.
-    patrones: accionContiene('post aps', 'de aps', 'aps pre', ' aps ', 'a sap'),
+    patrones: accionContiene(
+      'post odc', 'de odc', 'odc pre', ' odc ', 'a sap', 'facturado en campaña',
+      // Registros anteriores al cambio de nombre APS -> ODC.
+      'post aps', 'de aps', 'aps pre', ' aps ',
+    ),
   },
   {
     value: 'actividad_comercial', label: 'Actividad comercial', grupo: 'CRM y soporte',
@@ -242,12 +250,12 @@ export const MODULOS: Regla[] = [
 //     pero el flujo de desposteo es su propia categoria.
 export const CATEGORIAS: Regla[] = [
   {
-    value: 'desposteo', label: 'Desposteo', grupo: 'Operaciones',
-    patrones: accionContiene('desposteo'),
+    value: 'desposteo', label: 'Cancelación de facturado', grupo: 'Operaciones',
+    patrones: accionContiene('desposteo', 'cancelación de facturado'),
   },
   {
-    value: 'posteo', label: 'Posteo', grupo: 'Operaciones',
-    patrones: accionContiene('post aps', 'post a sap', 'cancelar post'),
+    value: 'posteo', label: 'Facturado', grupo: 'Operaciones',
+    patrones: accionContiene('facturado en campaña', 'facturado de odc', 'post odc', 'post aps', 'post a sap', 'cancelar post'),
   },
   {
     value: 'solicitud_autorizacion', label: 'Solicitud de autorización', grupo: 'Autorizaciones',

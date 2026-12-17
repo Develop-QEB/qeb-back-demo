@@ -4195,7 +4195,7 @@ export class PropuestasController {
       if (bloqueadasAps.length > 0) {
         res.status(409).json({
           success: false,
-          error: `${bloqueadasAps.length} reserva(s) tienen APS asignado y no se pueden eliminar`,
+          error: `${bloqueadasAps.length} reserva(s) tienen ODC asignada y no se pueden eliminar`,
           bloqueadas: bloqueadasAps.map(r => ({ id: r.id, APS: r.APS })),
         });
         return;

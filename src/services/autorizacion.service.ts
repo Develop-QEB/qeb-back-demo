@@ -2361,7 +2361,7 @@ export async function ejecutarEliminacionCarasCampana(
   });
   if (apsAsignados.length > 0) {
     const apsList = Array.from(new Set(apsAsignados.map((r) => r.APS).filter(Boolean)));
-    throw new Error(`No se puede eliminar: el circuito tiene reserva(s) con APS asignado (${apsList.join(', ')}). Cancela el APS antes.`);
+    throw new Error(`No se puede eliminar: el circuito tiene reserva(s) con ODC asignada (${apsList.join(', ')}). Cancela la ODC antes.`);
   }
 
   const reservasCount = await prisma.reservas.count({

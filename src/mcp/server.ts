@@ -29,7 +29,7 @@ const INSTRUCCIONES_BASE =
   'Los periodos se manejan en catorcenas (14 días, 26 por año); ' +
   'usa catorcena_actual para saber cuál está vigente. ' +
   '"cliente" es el anunciante y "razon_social" quien factura. Las unidades de impresión (artículos IM-) no son caras: ' +
-  'vienen aparte en unidades_impresion. Para saber qué cambió en un registro y quién lo hizo, usa historial. El gestor de artes solo incluye caras con APS asignado: artes_campana dice qué catorcenas aún no entran. ' +
+  'vienen aparte en unidades_impresion. Para saber qué cambió en un registro y quién lo hizo, usa historial. El gestor de artes solo incluye caras con ODC asignada: artes_campana dice qué catorcenas aún no entran. ' +
   'Para el significado de tipos y estatus de tarea, y la diferencia entre responsable y asignado, usa glosario (tema tareas). ' +
   'En inventario cada registro es una cara, no un mueble; el estatus es administrativo y la ocupación por catorcena sale de disponibilidad_inventario. ' +
   'Para el significado de los campos de inventario usa glosario (tema inventario). ' +

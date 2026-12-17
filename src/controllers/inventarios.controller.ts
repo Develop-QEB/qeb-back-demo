@@ -1373,7 +1373,7 @@ export class InventariosController {
               r.articulo,
               `Reserva #${r.reserva_id}`,
               `Estatus actual: ${r.estatus || '(sin estatus)'}`,
-              r.aps && r.aps > 0 ? `APS #${r.aps}` : null,
+              r.aps && r.aps > 0 ? `ODC #${r.aps}` : null,
             ].filter(Boolean).join(' · '),
             usuario_nombre: null,
             fecha: new Date(`${r.fecha_reserva}T12:00:00`),
@@ -1536,7 +1536,7 @@ export class InventariosController {
           data: { deleted_at: new Date() },
         });
       }
-      console.log(`[poblarEspacios] Soft-deletadas ${sinApsIds.length} reservas sin APS para evitar zombis. ${conApsCount} con APS preservadas (revisar manualmente porque van a quedar huérfanas tras el truncate).`);
+      console.log(`[poblarEspacios] Soft-deletadas ${sinApsIds.length} reservas sin ODC para evitar zombis. ${conApsCount} con ODC preservadas (revisar manualmente porque van a quedar huérfanas tras el truncate).`);
 
       // 1. Limpiar la tabla espacio_inventario
       await prisma.espacio_inventario.deleteMany({});

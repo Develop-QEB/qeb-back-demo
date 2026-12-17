@@ -1584,7 +1584,7 @@ export class CampanasController {
           WHERE ct.id = ? AND rsv.deleted_at IS NULL
         `, campanaAnterior.cotizacion_id);
         if (hasAps[0]?.has_aps === 1) {
-          res.status(400).json({ success: false, error: `No se puede ${status === 'Cancelada' ? 'cancelar' : 'rechazar'} una campaña que ya tiene APS asignado.` });
+          res.status(400).json({ success: false, error: `No se puede ${status === 'Cancelada' ? 'cancelar' : 'rechazar'} una campaña que ya tiene ODC asignada.` });
           return;
         }
       }
@@ -3396,7 +3396,7 @@ export class CampanasController {
       });
     } catch (error) {
       console.error('Error en getInventarioConAPS:', error);
-      const message = error instanceof Error ? error.message : 'Error al obtener inventario con APS';
+      const message = error instanceof Error ? error.message : 'Error al obtener inventario con ODC';
       res.status(500).json({
         success: false,
         error: message,
@@ -4518,8 +4518,8 @@ export class CampanasController {
               for (const responsableId of involucrados) {
                 await prisma.tareas.create({
                   data: {
-                    titulo: 'APS removido de reservas',
-                    descripcion: `${userName} ha removido APS de ${totalAffected} reserva(s) en la campaña "${campana.nombre || campanaId}"`,
+                    titulo: 'ODC removida de reservas',
+                    descripcion: `${userName} ha removido ODC de ${totalAffected} reserva(s) en la campaña "${campana.nombre || campanaId}"`,
                     tipo: 'Notificación',
                     estatus: 'Pendiente',
                     id_responsable: responsableId,
@@ -4539,9 +4539,9 @@ export class CampanasController {
                 data: {
                   tipo: 'Campaña',
                   ref_id: campanaId,
-                  accion: 'Remoción de APS',
+                  accion: 'Remoción de ODC',
                   fecha_hora: now,
-                  detalles: `${userName} removió APS de ${totalAffected} reserva(s)`,
+                  detalles: `${userName} removió ODC de ${totalAffected} reserva(s)`,
                 },
               });
             }
@@ -4552,13 +4552,13 @@ export class CampanasController {
       res.json({
         success: true,
         data: {
-          message: `APS eliminado de ${totalAffected} reserva(s)`,
+          message: `ODC eliminada de ${totalAffected} reserva(s)`,
           affected: totalAffected,
         },
       });
     } catch (error) {
       console.error('Error en removeAPS:', error);
-      const message = error instanceof Error ? error.message : 'Error al quitar APS';
+      const message = error instanceof Error ? error.message : 'Error al quitar ODC';
       res.status(500).json({
         success: false,
         error: message,
@@ -8964,7 +8964,7 @@ export class CampanasController {
         // 'campana'/campanaId y no aparecía (feedback Jos).
         tipo: 'Campaña',
         refId: before?.propuesta_id ?? campanaId,
-        accion: `POST a SAP en campaña #${campanaId} ${before?.nombre ? `"${before.nombre}"` : ''}`.trim(),
+        accion: `Facturado en campaña #${campanaId} ${before?.nombre ? `"${before.nombre}"` : ''}`.trim(),
         usuario: req.user?.nombre || 'Usuario',
         usuarioId: req.user?.userId,
         usuarioRol: req.user?.rol,
@@ -8986,7 +8986,7 @@ export class CampanasController {
       res.json({ success: true });
     } catch (error) {
       console.error('Error en markPostedToSAP:', error);
-      res.status(500).json({ success: false, error: 'Error al marcar como enviado a SAP' });
+      res.status(500).json({ success: false, error: 'Error al marcar como facturado' });
     }
   }
 
@@ -9048,7 +9048,7 @@ export class CampanasController {
           data: {
             tipo: 'Campaña',
             ref_id: propuestaId ?? campanaId,
-            accion: 'POST APS a SAP',
+            accion: 'Facturado de ODC',
             fecha_hora: new Date(),
             detalles: JSON.stringify({
               usuario: userName,
@@ -9059,14 +9059,14 @@ export class CampanasController {
               circuitos: circuitosAps,
             }),
           },
-        }).catch(err => console.error('Error guardando historial POST APS:', err));
+        }).catch(err => console.error('Error guardando historial POST ODC:', err));
       }
 
       emitToCampana(campanaId, SOCKET_EVENTS.CAMPANA_APS_POSTED, { campanaId, posted_aps: merged });
       res.json({ success: true, posted_aps: merged });
     } catch (error) {
       console.error('Error en markPostedAPS:', error);
-      res.status(500).json({ success: false, error: 'Error al marcar APS como enviados' });
+      res.status(500).json({ success: false, error: 'Error al marcar ODC como facturadas' });
     }
   }
 
@@ -9132,7 +9132,7 @@ export class CampanasController {
       res.json({ success: true, registradas: creadas });
     } catch (error) {
       console.error('Error en registrarPostLog:', error);
-      res.status(500).json({ success: false, error: 'Error al registrar la bitácora de POST' });
+      res.status(500).json({ success: false, error: 'Error al registrar la bitácora de facturado' });
     }
   }
 
@@ -9179,7 +9179,7 @@ export class CampanasController {
       res.json({ success: true, data });
     } catch (error) {
       console.error('Error en getPostLog:', error);
-      res.status(500).json({ success: false, error: 'Error al obtener la bitácora de POST' });
+      res.status(500).json({ success: false, error: 'Error al obtener la bitácora de facturado' });
     }
   }
 
@@ -9201,11 +9201,11 @@ export class CampanasController {
       const esTI = esRolTI(rol);
       const puedeBypass = puedeBypassearDesposteo(rol);
       if (!esTI && !puedeBypass) {
-        res.status(403).json({ success: false, error: 'Tu rol no puede cancelar posteos a SAP' });
+        res.status(403).json({ success: false, error: 'Tu rol no puede cancelar lo facturado' });
         return;
       }
       if (!aps || aps.length === 0) {
-        res.status(400).json({ success: false, error: 'Debes especificar los APS a cancelar' });
+        res.status(400).json({ success: false, error: 'Debes especificar las ODC a cancelar' });
         return;
       }
 
@@ -9221,7 +9221,7 @@ export class CampanasController {
       if (noAutorizados.length > 0 && !puedeBypass) {
         res.status(403).json({
           success: false,
-          error: 'Falta solicitud de desposteo aprobada para uno o mas APS',
+          error: 'Falta solicitud de cancelación de facturado aprobada para una o mas ODC',
           detalles: noAutorizados,
         });
         return;
@@ -9259,7 +9259,7 @@ export class CampanasController {
           data: {
             tipo: 'Campaña',
             ref_id: propuestaId ?? campanaId,
-            accion: 'Cancelar POST APS',
+            accion: 'Cancelar facturado de ODC',
             fecha_hora: new Date(),
             detalles: JSON.stringify({
               usuario: userName,
@@ -9269,7 +9269,7 @@ export class CampanasController {
               totalApsCancelados: apsQuitados.length,
             }),
           },
-        }).catch(err => console.error('Error guardando historial cancel POST APS:', err));
+        }).catch(err => console.error('Error guardando historial cancel POST ODC:', err));
 
         // Guardar la CANCELACIÓN en la bitácora de posteos (campania_post_log) para que
         // aparezca en el "Historial de posteos" (con su catorcena), copiando el snapshot
@@ -9307,7 +9307,7 @@ export class CampanasController {
             await registrarBypass(campanaId, apsX, actor, bypass_motivo || 'Bypass sin motivo');
           }
         } catch (err) {
-          console.error(`[unmarkPostedAPS] cierre solicitud APS ${apsX} fallo:`, err);
+          console.error(`[unmarkPostedAPS] cierre solicitud ODC ${apsX} fallo:`, err);
         }
       }
 
@@ -9315,7 +9315,7 @@ export class CampanasController {
       res.json({ success: true, posted_aps: remaining });
     } catch (error) {
       console.error('Error en unmarkPostedAPS:', error);
-      res.status(500).json({ success: false, error: 'Error al cancelar POST de APS' });
+      res.status(500).json({ success: false, error: 'Error al cancelar lo facturado de la ODC' });
     }
   }
 
@@ -9389,7 +9389,7 @@ export class CampanasController {
           data: {
             tipo: 'Campaña',
             ref_id: propuestaId ?? campanaId,
-            accion: 'Cancelar APS Pre Factura',
+            accion: 'Cancelar ODC Pre Factura',
             fecha_hora: new Date(),
             detalles: JSON.stringify({
               usuario: userName,
@@ -9515,9 +9515,9 @@ export class CampanasController {
           res.status(400).json({
             success: false,
             error:
-              `No se puede asignar ${prefactura ? 'APS Pre Factura' : 'APS'}: ${bloqueadas.length} circuito(s) seleccionado(s) ` +
+              `No se puede asignar ${prefactura ? 'ODC Pre Factura' : 'ODC'}: ${bloqueadas.length} circuito(s) seleccionado(s) ` +
               `no tienen la autorización de Dirección aprobada.\n${detalle}\n\n` +
-              `Solo se puede asignar APS a circuitos con autorización DG y DCM aprobadas. ` +
+              `Solo se puede asignar ODC a circuitos con autorización DG y DCM aprobadas. ` +
               `Deselecciona estos circuitos o espera a que Dirección los apruebe.`,
             autorizacion: {
               bloqueadas: bloqueadas.map(({ cara, motivo }) => ({
@@ -9540,7 +9540,7 @@ export class CampanasController {
         SELECT IFNULL(MAX(CAST(APS AS UNSIGNED)), 0) as maxAPS FROM reservas
       `;
       const newAPS = Number(maxAPSResult[0]?.maxAPS || 0) + 1;
-      console.log('assignAPS - nuevo APS:', newAPS, '| scIds campaña:', scIdsForCampaign.length);
+      console.log('assignAPS - nueva ODC:', newAPS, '| scIds campaña:', scIdsForCampaign.length);
 
       // Paso 2 y 3: Procesar artículos con inventario (flujo normal)
       if (hasInventario) {
@@ -9689,8 +9689,8 @@ export class CampanasController {
       }
 
       const nombreCampana = campana?.nombre || 'Campaña';
-      const tipoLabel = prefactura ? 'APS Pre Factura' : 'APS';
-      const tituloNotificacion = `${tipoLabel} #${newAPS} asignado - ${nombreCampana}`;
+      const tipoLabel = prefactura ? 'ODC Pre Factura' : 'ODC';
+      const tituloNotificacion = `${tipoLabel} #${newAPS} asignada - ${nombreCampana}`;
       const descripcionNotificacion = `${userName} asignó ${tipoLabel} #${newAPS} a ${totalItems} ubicación(es)`;
 
       // Pre Factura: registrar el APS en el JSON de la campaña para que el
@@ -9757,7 +9757,7 @@ export class CampanasController {
           data: {
             tipo: 'Campaña',
             ref_id: propuesta.id,
-            accion: prefactura ? 'Asignación APS Pre Factura' : 'Asignación APS',
+            accion: prefactura ? 'Asignación ODC Pre Factura' : 'Asignación ODC',
             fecha_hora: now,
             detalles: `${userName} asignó ${tipoLabel} #${newAPS} a ${totalItems} ubicación(es)`,
           },
@@ -9768,12 +9768,12 @@ export class CampanasController {
         success: true,
         data: {
           aps: newAPS,
-          message: `APS ${newAPS} asignado correctamente`,
+          message: `ODC ${newAPS} asignada correctamente`,
         },
       });
     } catch (error) {
       console.error('Error en assignAPS:', error);
-      const message = error instanceof Error ? error.message : 'Error al asignar APS';
+      const message = error instanceof Error ? error.message : 'Error al asignar ODC';
       res.status(500).json({
         success: false,
         error: message,
@@ -12324,7 +12324,7 @@ export class CampanasController {
       if (bloqueadasAps.length > 0) {
         res.status(409).json({
           success: false,
-          error: `${bloqueadasAps.length} reserva(s) tienen APS asignado y no se pueden eliminar`,
+          error: `${bloqueadasAps.length} reserva(s) tienen ODC asignada y no se pueden eliminar`,
           bloqueadas: bloqueadasAps.map(r => ({ id: r.id, APS: r.APS })),
         });
         return;
@@ -13512,7 +13512,7 @@ export class CampanasController {
         const apsList = Array.from(new Set(apsAsignados.map(r => r.APS).filter(Boolean)));
         res.status(400).json({
           success: false,
-          error: `No se puede eliminar: el circuito tiene ${apsAsignados.length} reserva(s) con APS asignado (${apsList.join(', ')}). Cancela el APS antes de eliminar.`,
+          error: `No se puede eliminar: el circuito tiene ${apsAsignados.length} reserva(s) con ODC asignada (${apsList.join(', ')}). Cancela la ODC antes de eliminar.`,
         });
         return;
       }

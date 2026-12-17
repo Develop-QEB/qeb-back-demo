@@ -806,7 +806,7 @@ export async function limpiarCeldasDuplicadas(
         resultado.omitidas.push({
           inventario_id: celda.inventario_id, anio: celda.anio,
           numero_catorcena: celda.numero_catorcena, tipo: tipoCelda,
-          motivo: `La reserva más nueva ya tiene APS (#${intrusasConAps.map(r => r.id).join(', #')}): requiere revisión manual`,
+          motivo: `La reserva más nueva ya tiene ODC (#${intrusasConAps.map(r => r.id).join(', #')}): requiere revisión manual`,
         });
         continue;
       }
@@ -816,7 +816,7 @@ export async function limpiarCeldasDuplicadas(
         resultado.omitidas.push({
           inventario_id: celda.inventario_id, anio: celda.anio,
           numero_catorcena: celda.numero_catorcena, tipo: tipoCelda,
-          motivo: `${conAps.length} reservas con APS: requiere revisión manual`,
+          motivo: `${conAps.length} reservas con ODC: requiere revisión manual`,
         });
         continue;
       }
@@ -829,7 +829,7 @@ export async function limpiarCeldasDuplicadas(
       resultado.omitidas.push({
         inventario_id: celda.inventario_id, anio: celda.anio,
         numero_catorcena: celda.numero_catorcena, tipo: tipoCelda,
-        motivo: 'Todas las sobrantes tienen APS',
+        motivo: 'Todas las sobrantes tienen ODC',
       });
       continue;
     }
@@ -1283,7 +1283,7 @@ async function notificarConflictos(
     const resto = doblesVentas.length > 8 ? `\n… y ${doblesVentas.length - 8} más.` : '';
     secciones.push(
       `DOBLE VENTA (${doblesVentas.length} ${plural(doblesVentas.length, 'cara', 'caras')}): una campaña ya vendida tiene la cara solo como apartado tentativo ` +
-      `(nunca se marcó Vendido) y otra campaña la vendió en firme encima. No se limpia automáticamente: hay que decidir con Comercial y revisar el APS.\n` +
+      `(nunca se marcó Vendido) y otra campaña la vendió en firme encima. No se limpia automáticamente: hay que decidir con Comercial y revisar la ODC.\n` +
       lineas.join('\n') + resto
     );
   }

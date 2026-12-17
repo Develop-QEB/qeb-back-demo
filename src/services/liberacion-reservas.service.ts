@@ -125,7 +125,7 @@ export async function liberarReservasPropuestasVencidas(
   console.log(
     `${prefijo} (hoy CDMX ${hoy}): ` +
     `${propuestasLiberadas} propuesta(s), ${reservasLiberadas} reserva(s); ` +
-    `${omitidasPorAps} omitida(s) por tener reservas con APS.`
+    `${omitidasPorAps} omitida(s) por tener reservas con ODC.`
   );
 
   return { propuestasLiberadas, reservasLiberadas, omitidasPorAps };
@@ -181,7 +181,7 @@ async function liberarUnaPropuesta(
   const conAps = reservas.filter((r) => r.APS != null && r.APS > 0);
   if (conAps.length > 0) {
     console.warn(
-      `[LiberacionReservas] Propuesta #${prop.id} OMITIDA: ${conAps.length} reserva(s) con APS ` +
+      `[LiberacionReservas] Propuesta #${prop.id} OMITIDA: ${conAps.length} reserva(s) con ODC ` +
       `(${[...new Set(conAps.map((r) => r.APS))].slice(0, 10).join(', ')}) requieren revisión manual.`
     );
     return -1;

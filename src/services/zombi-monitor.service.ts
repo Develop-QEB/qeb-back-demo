@@ -59,15 +59,15 @@ export async function detectarYLimpiarZombis(opts: { autoClean?: boolean } = {})
   const apsT2 = [...new Set(t2ConAps.map(r => r.APS as number))].sort((a, b) => a - b);
 
   // Logging
-  console.log(`[ZombiMonitor] Tipo 1 (sin espacio_inventario): ${t1SinAps.length} sin APS, ${t1ConAps.length} con APS`);
-  console.log(`[ZombiMonitor] Tipo 2 (sin solicitudCaras): ${t2SinAps.length} sin APS, ${t2ConAps.length} con APS`);
+  console.log(`[ZombiMonitor] Tipo 1 (sin espacio_inventario): ${t1SinAps.length} sin ODC, ${t1ConAps.length} con ODC`);
+  console.log(`[ZombiMonitor] Tipo 2 (sin solicitudCaras): ${t2SinAps.length} sin ODC, ${t2ConAps.length} con ODC`);
   if (autoClean && totalLimpiadas > 0) {
-    console.log(`[ZombiMonitor] Soft-deletadas ${totalLimpiadas} reservas zombi sin APS`);
+    console.log(`[ZombiMonitor] Soft-deletadas ${totalLimpiadas} reservas zombi sin ODC`);
   }
   if (apsT1.length > 0 || apsT2.length > 0) {
-    console.warn(`[ZombiMonitor] ALERTA: ${t1ConAps.length + t2ConAps.length} reservas zombi CON APS requieren revisión manual`);
-    if (apsT1.length > 0) console.warn(`[ZombiMonitor]   APS Tipo 1 (sample): ${apsT1.slice(0, 10).join(', ')}${apsT1.length > 10 ? `...+${apsT1.length - 10}` : ''}`);
-    if (apsT2.length > 0) console.warn(`[ZombiMonitor]   APS Tipo 2 (sample): ${apsT2.slice(0, 10).join(', ')}${apsT2.length > 10 ? `...+${apsT2.length - 10}` : ''}`);
+    console.warn(`[ZombiMonitor] ALERTA: ${t1ConAps.length + t2ConAps.length} reservas zombi CON ODC requieren revisión manual`);
+    if (apsT1.length > 0) console.warn(`[ZombiMonitor]   ODC Tipo 1 (sample): ${apsT1.slice(0, 10).join(', ')}${apsT1.length > 10 ? `...+${apsT1.length - 10}` : ''}`);
+    if (apsT2.length > 0) console.warn(`[ZombiMonitor]   ODC Tipo 2 (sample): ${apsT2.slice(0, 10).join(', ')}${apsT2.length > 10 ? `...+${apsT2.length - 10}` : ''}`);
   }
 
   return {

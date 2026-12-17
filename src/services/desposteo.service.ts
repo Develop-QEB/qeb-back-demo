@@ -919,7 +919,7 @@ export async function crearSolicitudDesposteo(input: CrearInput) {
   });
   if (enVuelo) {
     throw new Error(
-      `Ya existe una solicitud activa #${enVuelo.id} (estatus: ${enVuelo.estatus}) para APS ${aps} de la campana #${campaniaId}. Espera a que se cierre para iniciar otra.`
+      `Ya existe una solicitud activa #${enVuelo.id} (estatus: ${enVuelo.estatus}) para ODC ${aps} de la campana #${campaniaId}. Espera a que se cierre para iniciar otra.`
     );
   }
 
@@ -940,7 +940,7 @@ export async function crearSolicitudDesposteo(input: CrearInput) {
   if (!gc) {
     const quien = esRolAnalista(rol) ? 'del asesor al que estas asignada' : 'tuyo';
     throw new Error(
-      `No se encontro el gerente comercial ${quien} para autorizar el desposteo. `
+      `No se encontro el gerente comercial ${quien} para autorizar la cancelación de facturado. `
       + `Pide a TI que te agregue a un equipo con proposito 'filtro_desposteo' o 'filtro_autorizacion' que tenga un Gerente Comercial.`
     );
   }
@@ -961,9 +961,9 @@ export async function crearSolicitudDesposteo(input: CrearInput) {
 
   await crearTareaDesposteo({
     tipo: 'Filtro Desposteo',
-    titulo: `Filtro desposteo APS ${aps} - ${snapshot.campania_nombre}`,
+    titulo: `Filtro cancelación de facturado ODC ${aps} - ${snapshot.campania_nombre}`,
     descripcion:
-      `${asesor.nombre} solicito el desposteo del APS ${aps} de la campana "${snapshot.campania_nombre}"` +
+      `${asesor.nombre} solicito la cancelación de facturado de la ODC ${aps} de la campana "${snapshot.campania_nombre}"` +
       (snapshot.razon_social ? ` (${snapshot.razon_social})` : '') +
       `. Monto estimado $${snapshot.monto_estimado.toFixed(2)}. Da tu check o rechaza con motivo.`,
     responsable: gc,
@@ -976,7 +976,7 @@ export async function crearSolicitudDesposteo(input: CrearInput) {
     await logHistorial({
       tipo: 'Desposteo',
       refId: campaniaId,
-      accion: `Solicito desposteo APS ${aps} (solicitud #${solicitud.id})`,
+      accion: `Solicito cancelación de facturado ODC ${aps} (solicitud #${solicitud.id})`,
       usuario: asesor.nombre,
       usuarioId: asesor.id,
       origen: 'desposteo',
@@ -997,8 +997,8 @@ export async function crearSolicitudDesposteo(input: CrearInput) {
       filtrado,
       campaniaId,
       solicitud.id,
-      `Se inicio desposteo - APS ${aps}`,
-      `${asesor.nombre} solicito el desposteo del APS ${aps} de "${snapshot.campania_nombre}". Nota: ${notaLimpia}`,
+      `Se inició cancelación de facturado - ODC ${aps}`,
+      `${asesor.nombre} solicito la cancelación de facturado de la ODC ${aps} de "${snapshot.campania_nombre}". Nota: ${notaLimpia}`,
     );
   } catch (e) {
     console.error('[desposteo.crear] notificar equipo campana:', e);
@@ -1024,7 +1024,7 @@ async function requireSolicitud(id: number) {
   const s = await prisma.desposteo_solicitudes.findFirst({
     where: { id, deleted_at: null },
   });
-  if (!s) throw new Error(`Solicitud desposteo #${id} no encontrada`);
+  if (!s) throw new Error(`Solicitud cancelación de facturado #${id} no encontrada`);
   return s;
 }
 
@@ -1062,9 +1062,9 @@ export async function aprobarFiltroGerente(id: number, gc: ActorInfo, nota?: str
   const snapshot = parseSnapshot(s.snapshot_aps);
   await crearTareaDesposteo({
     tipo: 'Autorización Desposteo',
-    titulo: `Autorizacion desposteo APS ${s.aps} - ${snapshot?.campania_nombre || `campana #${s.campania_id}`}`,
+    titulo: `Autorizacion cancelación de facturado ODC ${s.aps} - ${snapshot?.campania_nombre || `campana #${s.campania_id}`}`,
     descripcion:
-      `${gc.nombre} aprobo el filtro para desposteo del APS ${s.aps}. ` +
+      `${gc.nombre} aprobo el filtro para cancelación de facturado de la ODC ${s.aps}. ` +
       (snapshot?.razon_social ? `Cliente: ${snapshot.razon_social}. ` : '') +
       `Monto $${(snapshot?.monto_estimado || 0).toFixed(2)}. ` +
       `Aprueba o rechaza con motivo.`,
@@ -1084,7 +1084,7 @@ export async function aprobarFiltroGerente(id: number, gc: ActorInfo, nota?: str
     await logHistorial({
       tipo: 'Desposteo',
       refId: s.campania_id,
-      accion: `Filtro GC aprobo desposteo APS ${s.aps} (solicitud #${id})`,
+      accion: `Filtro GC aprobo cancelación de facturado ODC ${s.aps} (solicitud #${id})`,
       usuario: gc.nombre,
       usuarioId: gc.id,
       origen: 'desposteo',
@@ -1105,8 +1105,8 @@ export async function aprobarFiltroGerente(id: number, gc: ActorInfo, nota?: str
       dest,
       s.campania_id,
       id,
-      `Filtro GC aprobado - APS ${s.aps}`,
-      `${gc.nombre} aprobo el filtro para el desposteo del APS ${s.aps}. Ya paso a facturacion.`,
+      `Filtro GC aprobado - ODC ${s.aps}`,
+      `${gc.nombre} aprobo el filtro para la cancelación de facturado de la ODC ${s.aps}. Ya paso a facturacion.`,
     );
   } catch (e) {
     console.error('[desposteo.aprobarFiltroGerente] notificar equipo:', e);
@@ -1148,15 +1148,15 @@ export async function rechazarFiltroGerente(id: number, gc: ActorInfo, nota: str
     destRechFiltro,
     s.campania_id,
     id,
-    `Desposteo rechazado por gerente - APS ${s.aps}`,
-    `${gc.nombre} rechazo el desposteo del APS ${s.aps}. Motivo: ${notaLimpia}`,
+    `Cancelación de facturado rechazada por gerente - ODC ${s.aps}`,
+    `${gc.nombre} rechazo la cancelación de facturado de la ODC ${s.aps}. Motivo: ${notaLimpia}`,
   );
 
   try {
     await logHistorial({
       tipo: 'Desposteo',
       refId: s.campania_id,
-      accion: `Filtro GC rechazo desposteo APS ${s.aps} (solicitud #${id})`,
+      accion: `Filtro GC rechazo cancelación de facturado ODC ${s.aps} (solicitud #${id})`,
       usuario: gc.nombre,
       usuarioId: gc.id,
       origen: 'desposteo',
@@ -1198,9 +1198,9 @@ export async function aprobarFacturacion(id: number, actor: ActorInfo, nota?: st
     ti,
     s.campania_id,
     id,
-    `Desposteo aprobado listo para ejecutar - APS ${s.aps}`,
+    `Cancelación de facturado aprobada lista para ejecutar - ODC ${s.aps}`,
     `Solicitud #${id} aprobada por ${actor.nombre}. ` +
-      `Ya puedes cancelar el POST a SAP del APS ${s.aps} en la campana ${snap?.campania_nombre || `#${s.campania_id}`} desde el detalle de campana.`,
+      `Ya puedes cancelar lo facturado de la ODC ${s.aps} en la campana ${snap?.campania_nombre || `#${s.campania_id}`} desde el detalle de campana.`,
   );
 
   // Tambien avisar al asesor + GC + equipo de la campana que su solicitud
@@ -1217,15 +1217,15 @@ export async function aprobarFacturacion(id: number, actor: ActorInfo, nota?: st
     otros.filter(u => u.id !== actor.id),
     s.campania_id,
     id,
-    `Desposteo aprobado por facturacion - APS ${s.aps}`,
-    `${actor.nombre} aprobo el desposteo. TI proximamente lo ejecutara.`,
+    `Cancelación de facturado aprobada por facturacion - ODC ${s.aps}`,
+    `${actor.nombre} aprobo la cancelación de facturado. TI proximamente la ejecutara.`,
   );
 
   try {
     await logHistorial({
       tipo: 'Desposteo',
       refId: s.campania_id,
-      accion: `Facturacion aprobo desposteo APS ${s.aps} (solicitud #${id})`,
+      accion: `Facturacion aprobo cancelación de facturado ODC ${s.aps} (solicitud #${id})`,
       usuario: actor.nombre,
       usuarioId: actor.id,
       origen: 'desposteo',
@@ -1272,15 +1272,15 @@ export async function rechazarFacturacion(id: number, actor: ActorInfo, nota: st
     otros.filter(u => u.id !== actor.id),
     s.campania_id,
     id,
-    `Desposteo rechazado por facturacion - APS ${s.aps}`,
-    `${actor.nombre} rechazo el desposteo. Motivo: ${notaLimpia}`,
+    `Cancelación de facturado rechazada por facturacion - ODC ${s.aps}`,
+    `${actor.nombre} rechazo la cancelación de facturado. Motivo: ${notaLimpia}`,
   );
 
   try {
     await logHistorial({
       tipo: 'Desposteo',
       refId: s.campania_id,
-      accion: `Facturacion rechazo desposteo APS ${s.aps} (solicitud #${id})`,
+      accion: `Facturacion rechazo cancelación de facturado ODC ${s.aps} (solicitud #${id})`,
       usuario: actor.nombre,
       usuarioId: actor.id,
       origen: 'desposteo',
@@ -1316,7 +1316,7 @@ export async function verificarAutorizacionEjecucion(
   if (!s) {
     return {
       ok: false,
-      motivo: `No hay solicitud de desposteo aprobada para el APS ${aps} de la campana #${campaniaId}. Pide autorizacion primero (Comercial - Filtro Gerente - Facturacion).`,
+      motivo: `No hay solicitud de cancelación de facturado aprobada para la ODC ${aps} de la campana #${campaniaId}. Pide autorizacion primero (Comercial - Filtro Gerente - Facturacion).`,
     };
   }
   return { ok: true, solicitudId: s.id };
@@ -1352,7 +1352,7 @@ export async function cerrarPorEjecucion(
     solicitudId,
     ti,
     'ejecucion',
-    (notaAdicional || '').trim() || `Desposteo ejecutado en SAP por ${ti.nombre}`,
+    (notaAdicional || '').trim() || `Cancelación de facturado ejecutada por ${ti.nombre}`,
   );
 
   const equipoEjec = await resolverDestinatariosCampana(s.campania_id).catch(() => [] as ActorInfo[]);
@@ -1382,15 +1382,15 @@ export async function cerrarPorEjecucion(
     destUnicos.filter(u => u.id !== ti.id),
     s.campania_id,
     solicitudId,
-    `POST cancelado - APS ${s.aps}`,
-    `${ti.nombre} cancelo el POST del APS ${s.aps} en SAP.`,
+    `Facturado cancelado - ODC ${s.aps}`,
+    `${ti.nombre} cancelo lo facturado de la ODC ${s.aps}.`,
   );
 
   try {
     await logHistorial({
       tipo: 'Desposteo',
       refId: s.campania_id,
-      accion: `TI ejecuto desposteo APS ${s.aps} (solicitud #${solicitudId})`,
+      accion: `TI ejecuto cancelación de facturado ODC ${s.aps} (solicitud #${solicitudId})`,
       usuario: ti.nombre,
       usuarioId: ti.id,
       origen: 'desposteo',
@@ -1442,7 +1442,7 @@ export async function registrarBypass(
     await logHistorial({
       tipo: 'Desposteo',
       refId: campaniaId,
-      accion: `BYPASS ${actor.nombre} ejecuto desposteo APS ${aps} sin flujo (solicitud #${s.id})`,
+      accion: `BYPASS ${actor.nombre} ejecuto cancelación de facturado ODC ${aps} sin flujo (solicitud #${s.id})`,
       usuario: actor.nombre,
       usuarioId: actor.id,
       origen: 'desposteo',
@@ -1460,8 +1460,8 @@ export async function registrarBypass(
       equipo.filter(u => u.id !== actor.id),
       campaniaId,
       s.id,
-      `BYPASS de desposteo - APS ${aps}`,
-      `${actor.nombre} (Admin/DEV) ejecuto el desposteo del APS ${aps} sin pasar por el flujo normal. Motivo: ${motivo || 'sin motivo'}`,
+      `BYPASS de cancelación de facturado - ODC ${aps}`,
+      `${actor.nombre} (Admin/DEV) ejecuto la cancelación de facturado de la ODC ${aps} sin pasar por el flujo normal. Motivo: ${motivo || 'sin motivo'}`,
     );
   } catch (e) {
     console.error('[desposteo.registrarBypass] notificar equipo:', e);

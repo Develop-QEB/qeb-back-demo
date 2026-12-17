@@ -1196,7 +1196,7 @@ export class DashboardController {
       res.json({ success: true, data });
     } catch (error) {
       const message =
-        error instanceof Error ? error.message : 'Error al obtener estado de posteo';
+        error instanceof Error ? error.message : 'Error al obtener el avance de facturado';
       res.status(500).json({ success: false, error: message });
     }
   }
