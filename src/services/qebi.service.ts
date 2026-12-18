@@ -342,8 +342,8 @@ export async function getEmbudo(f: FiltrosReporte) {
   const etapa = (nombre: string, valor: number) => ({ nombre, valor, pct: total ? Math.round((valor / total) * 1000) / 10 : 0 });
   return {
     etapas: [
-      etapa('Solicitudes', total),
-      etapa('Atendidas', de(sol, 'Atendida', 'Aprobada')),
+      etapa('Cotizaciones', total),
+      etapa('Cotizaciones atendidas', de(sol, 'Atendida', 'Aprobada')),
       etapa('Propuestas aprobadas', de(prop, 'Aprobada', 'Liberada', 'Pase a ventas')),
       etapa('Campañas activas', de(camp, 'Aprobada', 'Por iniciar', 'Inicializada', 'Activa', 'En curso', 'finalizada')),
       etapa('Finalizadas', de(camp, 'finalizada')),
@@ -361,7 +361,7 @@ export async function getCiclo(f: FiltrosReporte) {
   const propAprob = Math.max(0, r1(prom(pares.map(({ p }) => dias(p.fecha, d.campDeProp.get(p.id)?.aprobacion)))) ?? 0);
   const aprobadas = pares.filter(({ p }) => d.campDeProp.get(p.id)?.aprobacion).length;
   return {
-    etapas: [{ de: 'Solicitud', a: 'Propuesta', dias: solProp }, { de: 'Propuesta', a: 'Campaña', dias: propAprob }],
+    etapas: [{ de: 'Cotización', a: 'Propuesta', dias: solProp }, { de: 'Propuesta', a: 'Campaña', dias: propAprob }],
     cicloTotalDias: Math.round((solProp + propAprob) * 10) / 10,
     conversionGlobalPct: pares.length ? Math.round((aprobadas / pares.length) * 1000) / 10 : 0,
     total: pares.length,
