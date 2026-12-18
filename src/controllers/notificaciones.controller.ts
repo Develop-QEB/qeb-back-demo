@@ -18,6 +18,8 @@ import { emitToAll, SOCKET_EVENTS } from '../config/socket';
 import { correoPermitido } from '../utils/correoPrefs';
 import nodemailer from 'nodemailer';
 import { logHistorial } from '../utils/historial';
+import { TIPO_TAREA_ODC, TIPOS_TAREA_ODC, esTareaOdc } from '../constants/notificaciones';
+import { cambiarEstatusTareaOdc, hiloComentariosOdc, participantesOdc, OdcError } from '../services/odc-tareas.service';
 import { hasFullVisibility, hasTeamVisibility, getTeamMemberIds, getVisibleCampanaIds, getVisiblePropuestaIds } from '../utils/permissions';
 
 // Estatus que cuentan como "resueltos": no entran al badge de la campanita ni
@@ -60,7 +62,8 @@ function idAsignadoMatch(userId: number | string): Record<string, unknown>[] {
 //  - Solo cambia para 'Autorización DG', 'Autorización DCM' y sus filtros. En
 //    Eliminación y Desposteo el responsable YA es el aprobador (va también en
 //    `id_asignado`), así que ahí no cambia nada.
-const PREFIJOS_TAREA_SOLO_APROBADOR = ['Autorización', 'Filtro Autorización'];
+// 'Facturación ODC': quien la creó le da seguimiento en su propia tarea.
+const PREFIJOS_TAREA_SOLO_APROBADOR = ['Autorización', 'Filtro Autorización', TIPO_TAREA_ODC];
 
 const NO_ES_TAREA_DE_AUTORIZACION = {
   NOT: {
@@ -89,6 +92,10 @@ const ROLES_ACTIVIDAD_COMERCIAL = new Set([
 
 function puedeCrearActividadComercial(rol?: string | null): boolean {
   return !!rol && ROLES_ACTIVIDAD_COMERCIAL.has(rol);
+}
+
+function actorDe(req: AuthRequest) {
+  return { id: req.user?.userId || 0, nombre: req.user?.nombre || 'Usuario', rol: req.user?.rol };
 }
 
 export class NotificacionesController {
@@ -553,7 +560,10 @@ export class NotificacionesController {
 
       // Obtener comentarios según el tipo de tarea
       const GESTION_ARTES_TIPOS = ['Revisión de artes', 'Revision de artes', 'Correccion', 'Corrección', 'Instalación', 'Impresión', 'Testigo', 'Programación', 'Recepción', 'Producción'];
-      const isArtReviewTask = GESTION_ARTES_TIPOS.includes(tarea.tipo || '');
+      // Las dos tareas de una ODC comparten hilo en la misma tabla.
+      const hiloOdc = await hiloComentariosOdc(tarea);
+      const hiloId = hiloOdc ?? tarea.id;
+      const isArtReviewTask = hiloOdc !== null || GESTION_ARTES_TIPOS.includes(tarea.tipo || '');
       let comentarios: { id: number; autor_id: number; autor_nombre: string; autor_foto: string | null; contenido: string; fecha: Date; solicitud_id?: number; tarea_id?: number }[] = [];
 
       if (isArtReviewTask) {
@@ -561,7 +571,7 @@ export class NotificacionesController {
         const rawComentarios = await prisma.$queryRaw<{ id: number; tarea_id: number; autor_id: number; autor_nombre: string; contenido: string; fecha: Date }[]>`
           SELECT id, tarea_id, autor_id, autor_nombre, contenido, fecha
           FROM comentarios_revision_artes
-          WHERE tarea_id = ${tarea.id}
+          WHERE tarea_id = ${hiloId}
           ORDER BY fecha DESC
         `;
 
@@ -785,6 +795,17 @@ export class NotificacionesController {
       if (id_asignado !== undefined) updateData.id_asignado = id_asignado;
       if (archivo !== undefined) updateData.archivo = archivo;
       if (evidencia !== undefined) updateData.evidencia = evidencia;
+
+      // Tareas de ODC: finalizar/reabrir mueve también lo facturado y la tarea
+      // vinculada, así que el estatus no se escribe directo.
+      if (estatus !== undefined || tipo !== undefined) {
+        const previa = await prisma.tareas.findUnique({ where: { id: parseInt(id) }, select: { tipo: true } });
+        if (esTareaOdc(previa?.tipo)) {
+          delete updateData.tipo;
+          delete updateData.estatus;
+          if (estatus !== undefined) await cambiarEstatusTareaOdc(parseInt(id), estatus, actorDe(req));
+        }
+      }
 
       const tarea = await prisma.tareas.update({
         where: { id: parseInt(id) },
@@ -1029,7 +1050,7 @@ export class NotificacionesController {
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Error al actualizar tarea';
-      res.status(500).json({
+      res.status(error instanceof OdcError ? error.status : 500).json({
         success: false,
         error: message,
       });
@@ -1050,8 +1071,13 @@ export class NotificacionesController {
       }
       const esAutorizacion = !!tareaExistente.tipo && tareaExistente.tipo.includes('Autorización');
 
+      const esOdc = esTareaOdc(tareaExistente.tipo);
+      if (esOdc) await cambiarEstatusTareaOdc(tareaExistente.id, 'Atendido', actorDe(req));
+
       const tarea = esAutorizacion
         ? tareaExistente
+        : esOdc
+        ? { ...tareaExistente, estatus: 'Atendido' }
         : await prisma.tareas.update({
             where: { id: parseInt(id) },
             data: { estatus: 'Atendido' },
@@ -1086,7 +1112,7 @@ export class NotificacionesController {
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Error al marcar como leída';
-      res.status(500).json({
+      res.status(error instanceof OdcError ? error.status : 500).json({
         success: false,
         error: message,
       });
@@ -1112,16 +1138,38 @@ export class NotificacionesController {
         return;
       }
 
-      const result = await prisma.tareas.updateMany({
-        where: { id: { in: idsLimpios } },
+      // Las tareas de ODC van una por una (mueven lo facturado). Las que no
+      // procedan se reportan sin frenar al resto.
+      const tareasOdc = await prisma.tareas.findMany({
+        where: { id: { in: idsLimpios }, tipo: { in: TIPOS_TAREA_ODC } },
+        select: { id: true },
+      });
+      const omitidas: Array<{ id: number; error: string }> = [];
+      for (const t of tareasOdc) {
+        try {
+          await cambiarEstatusTareaOdc(t.id, estatus, actorDe(req));
+        } catch (e) {
+          if (!(e instanceof OdcError)) throw e;
+          omitidas.push({ id: t.id, error: e.message });
+        }
+      }
+      const idsOdc = new Set(tareasOdc.map(t => t.id));
+
+      const { count } = await prisma.tareas.updateMany({
+        where: { id: { in: idsLimpios.filter(n => !idsOdc.has(n)) } },
         data: { estatus },
       });
+      const affected = count + tareasOdc.length - omitidas.length;
+      if (affected === 0 && omitidas.length > 0) {
+        res.status(409).json({ success: false, error: omitidas[0].error });
+        return;
+      }
 
       emitToAll(SOCKET_EVENTS.NOTIFICACION_LEIDA, { ids: idsLimpios, estatus });
 
       // `data` es obligatorio: el cliente valida `response.data.data` y lanzaba
       // "Error en bulk update" aunque el UPDATE sí se hubiera aplicado.
-      res.json({ success: true, data: { affected: result.count }, affected: result.count });
+      res.json({ success: true, data: { affected, omitidas }, affected });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Error al actualizar bulk';
       res.status(500).json({ success: false, error: message });
@@ -1140,7 +1188,8 @@ export class NotificacionesController {
         // 'Atendido' filas ya Rechazado/Cancelado, perdiendo ese estatus (y sin
         // efecto en el badge, que ya las consideraba resueltas).
         estatus: { notIn: ESTATUS_RESUELTOS },
-        NOT: { tipo: { contains: 'Autorización' } },
+        // Las de ODC tampoco: cerrarlas aquí no facturaría la ODC.
+        NOT: [{ tipo: { contains: 'Autorización' } }, { tipo: { in: TIPOS_TAREA_ODC } }],
       };
 
       if (userId) {
@@ -1179,6 +1228,12 @@ export class NotificacionesController {
   async delete(req: AuthRequest, res: Response): Promise<void> {
     try {
       const { id } = req.params;
+
+      const previa = await prisma.tareas.findUnique({ where: { id: parseInt(id) }, select: { tipo: true } });
+      if (esTareaOdc(previa?.tipo)) {
+        res.status(409).json({ success: false, error: 'Las tareas de ODC no se eliminan: cancela la ODC desde la campaña' });
+        return;
+      }
 
       await prisma.tareas.delete({
         where: { id: parseInt(id) },
@@ -1385,7 +1440,10 @@ export class NotificacionesController {
       }
 
       const GESTION_ARTES_TIPOS = ['Revisión de artes', 'Revision de artes', 'Correccion', 'Corrección', 'Instalación', 'Impresión', 'Testigo', 'Programación', 'Recepción', 'Producción'];
-      const isArtReviewTask = GESTION_ARTES_TIPOS.includes(tarea.tipo || '');
+      // Las dos tareas de una ODC comparten hilo en la misma tabla.
+      const hiloOdc = await hiloComentariosOdc(tarea);
+      const hiloId = hiloOdc ?? tarea.id;
+      const isArtReviewTask = hiloOdc !== null || GESTION_ARTES_TIPOS.includes(tarea.tipo || '');
       const userName = req.user?.nombre || 'Usuario';
 
       let responsePayload: any = null;
@@ -1400,14 +1458,14 @@ export class NotificacionesController {
 
         await prisma.$executeRaw`
           INSERT INTO comentarios_revision_artes (tarea_id, autor_id, autor_nombre, contenido, fecha)
-          VALUES (${tarea.id}, ${userId}, ${autorNombre}, ${contenido.trim()}, NOW())
+          VALUES (${hiloId}, ${userId}, ${autorNombre}, ${contenido.trim()}, NOW())
         `;
 
         // Obtener el comentario recién insertado
         const [comentario] = await prisma.$queryRaw<{ id: number; tarea_id: number; autor_id: number; autor_nombre: string; contenido: string; fecha: Date }[]>`
           SELECT id, tarea_id, autor_id, autor_nombre, contenido, fecha
           FROM comentarios_revision_artes
-          WHERE tarea_id = ${tarea.id}
+          WHERE tarea_id = ${hiloId}
           ORDER BY id DESC
           LIMIT 1
         `;
@@ -1485,6 +1543,12 @@ export class NotificacionesController {
         involucrados.add(solicitudData.usuario_id);
       }
 
+      // ODC: la conversación es entre quien la creó y quienes facturan.
+      if (hiloOdc !== null) {
+        involucrados.clear();
+        for (const pid of await participantesOdc(tarea.id)) if (pid !== userId) involucrados.add(pid);
+      }
+
       // Crear una notificación para cada involucrado — try/catch por cada una
       const now = new Date();
       const fechaFin = new Date(now.getTime() + 24 * 60 * 60 * 1000); // +1 día
@@ -1551,14 +1615,17 @@ export class NotificacionesController {
       }
 
       const GESTION_ARTES_TIPOS = ['Revisión de artes', 'Revision de artes', 'Correccion', 'Corrección', 'Instalación', 'Impresión', 'Testigo', 'Programación', 'Recepción', 'Producción'];
-      const isArtReviewTask = GESTION_ARTES_TIPOS.includes(tarea.tipo || '');
+      // Las dos tareas de una ODC comparten hilo en la misma tabla.
+      const hiloOdc = await hiloComentariosOdc(tarea);
+      const hiloId = hiloOdc ?? tarea.id;
+      const isArtReviewTask = hiloOdc !== null || GESTION_ARTES_TIPOS.includes(tarea.tipo || '');
 
       if (isArtReviewTask) {
         // Para tareas de Revisión de artes / Corrección: usar tabla comentarios_revision_artes
         const rawComentarios = await prisma.$queryRaw<{ id: number; tarea_id: number; autor_id: number; autor_nombre: string; contenido: string; fecha: Date }[]>`
           SELECT id, tarea_id, autor_id, autor_nombre, contenido, fecha
           FROM comentarios_revision_artes
-          WHERE tarea_id = ${tarea.id}
+          WHERE tarea_id = ${hiloId}
           ORDER BY fecha DESC
         `;
 

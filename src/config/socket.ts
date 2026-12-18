@@ -382,7 +382,8 @@ export function emitTareaCreadaPopup(tarea: {
   const creadorEsResponsable =
     tipoNorm.startsWith('autorizacion') ||
     tipoNorm.startsWith('revision de artes') ||
-    tipoNorm.startsWith('correccion');
+    tipoNorm.startsWith('correccion') ||
+    tipoNorm.startsWith('facturacion odc');
   const destinatarios = new Set<number>();
   if (tarea.id_responsable && !creadorEsResponsable) destinatarios.add(tarea.id_responsable);
   if (!esNotif && tarea.id_asignado) {
