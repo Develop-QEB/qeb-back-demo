@@ -602,3 +602,18 @@ export async function anclarPeriodoCatorcena(
   }
   return { inicio, fin };
 }
+
+/**
+ * Demo: el artículo es "TIPO-NOMBRE" (RT-PARABUS). El nombre es una etiqueta
+ * escrita a mano; solo un cambio de TIPO de operación (RT, CT, IN, IM, ES, BF)
+ * libera las reservas del circuito. Renombrar no toca el inventario.
+ */
+export function cambioTipoOperacion(antes: string | null | undefined, despues: string | null | undefined): boolean {
+  const pref = (c: string | null | undefined) => {
+    const code = String(c ?? '').trim().toUpperCase();
+    const g = code.indexOf('-');
+    return g > 0 ? code.slice(0, g) : code;
+  };
+  if (!String(despues ?? '').trim()) return false;
+  return pref(antes) !== pref(despues);
+}

@@ -127,8 +127,7 @@ async function candidatosCara(cara: CaraRow) {
 
   if (cara.tipo && ['Tradicional', 'Digital'].includes(cara.tipo)) AND.push({ tradicional_digital: cara.tipo });
 
-  const nse = splitCsv(cara.nivel_socioeconomico);
-  if (nse.length) AND.push({ nivel_socioeconomico: { in: nse } });
+  // Demo: el inventario no trae NSE; el NSE no filtra (se quitó de la UI).
 
   // Plaza/estado: el valor puede ser estado real o plaza. "Ciudad de México / AM"
   // = CDMX + Edomex sin Toluca (Toluca es plaza aparte).

@@ -16,7 +16,7 @@ import {
 } from '../services/autorizacion.service';
 import { AUTORIZACIONES_DIRECCION_HABILITADAS, PERIODOS_LIBRES } from '../config/demo';
 import { etiquetaEstatus } from '../utils/estatusLabels';
-import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, validarFechaEnPeriodoCara, resolverCalendarioReserva, anclarPeriodoCatorcena } from '../services/circuitos.service';
+import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, cambioTipoOperacion, validarFechaEnPeriodoCara, resolverCalendarioReserva, anclarPeriodoCatorcena } from '../services/circuitos.service';
 import { getEspaciosBloqueados, createReservaConLock, venderReservasPropuestaConGuardian, VentaConflictoError, DesplazadaInfo, notificarReservasDesplazadas, ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL, esInventarioNoUtilizable, bloquearCircuitoPropuesta, desbloquearCircuitoPropuesta } from '../services/inventario-bloqueo.service';
 import { evaluarCompletadoSeguro, evaluarCompletadoPorReservasSeguro } from '../services/circuito-completado.service';
 import { registrarPaseVentasSeguro } from '../services/pase-ventas.service';
@@ -5177,7 +5177,7 @@ export class PropuestasController {
         (!!inicio_periodo && (!currentCara.inicio_periodo || new Date(inicio_periodo).getTime() !== new Date(currentCara.inicio_periodo).getTime())) ||
         (!!fin_periodo && (!currentCara.fin_periodo || new Date(fin_periodo).getTime() !== new Date(currentCara.fin_periodo).getTime()))
       );
-      const articuloCambioUp = !!articulo && articulo !== currentCara.articulo;
+      const articuloCambioUp = cambioTipoOperacion(currentCara.articulo, articulo);
       const motivoLiberacionUp = periodoCambioUp ? 'periodo' : 'artículo';
 
       // Anclar periodo del sc a su catorcena al editar (evita re-inflar el sc). Ver anclarPeriodoCatorcena.
@@ -5843,7 +5843,7 @@ export class PropuestasController {
             (!!data.inicio_periodo && (!currentCara.inicio_periodo || new Date(data.inicio_periodo).getTime() !== new Date(currentCara.inicio_periodo).getTime())) ||
             (!!data.fin_periodo && (!currentCara.fin_periodo || new Date(data.fin_periodo).getTime() !== new Date(currentCara.fin_periodo).getTime()))
           );
-          const articuloCambioP = !!currentCara && !!data.articulo && data.articulo !== currentCara.articulo;
+          const articuloCambioP = !!currentCara && cambioTipoOperacion(currentCara.articulo, data.articulo);
           if (periodoCambioP || articuloCambioP) {
             const motivoP = periodoCambioP ? 'periodo' : 'artículo';
             const { liberadas } = await liberarReservasCircuitoPorEdicion(tx, parseInt(caraId), motivoP);

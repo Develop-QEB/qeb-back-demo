@@ -617,10 +617,8 @@ export class InventariosController {
       }
 
       // Filter by NSE (nivel_socioeconomico)
-      if (nse) {
-        const nseList = (nse as string).split(',').map(n => n.trim());
-        where.nivel_socioeconomico = { in: nseList };
-      }
+      // Demo: el inventario no trae NSE, así que el NSE no filtra (se quitó de la UI).
+      void nse;
 
       // Filter by tipo (tradicional/digital)
       if (tipo) {

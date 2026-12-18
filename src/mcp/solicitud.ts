@@ -720,7 +720,6 @@ const llenarCircuito: HerramientaChat = {
       sin_llenar: [
         cIni === undefined ? 'periodo' : '',
         caras === undefined && tipoArt !== 'cortesía' ? 'caras' : '',
-        !nseTodos && (!nse || !nse.length) ? 'NSE' : '',
       ].filter(Boolean),
     };
   },
@@ -758,7 +757,7 @@ const ITEM_CIRCUITO = {
     },
     bonificacion: { type: 'integer', minimum: 0, description: 'Caras bonificadas por mes (no más que las de renta). Por defecto 0.' },
     tarifa_publica: { type: 'number', minimum: 0, description: 'Tarifa por cara por mes. Si se omite, se usa la tarifa pública típica del inventario.' },
-    nse: { type: 'array', items: { type: 'string' }, description: 'NSE como los da opciones_inventario. Si se omite, todos los de la plaza.' },
+    nse: { type: 'array', items: { type: 'string' }, description: 'No aplica en este sistema (el inventario no tiene NSE); no lo mandes.' },
     fecha_inicio: { type: 'string', description: 'Inicio, AAAA-MM-DD.' },
     fecha_fin: { type: 'string', description: 'Fin, AAAA-MM-DD. Si abarca varios meses, el sistema crea un circuito por mes.' },
     operacion: { type: 'string', enum: ['RT', 'IN', 'ES'], description: 'Por defecto RT (renta).' },
@@ -952,7 +951,7 @@ const llenarCircuitoDemo: HerramientaChat = {
       nse: {
         type: 'array',
         items: { type: 'string' },
-        description: 'NSE exactamente como los da opciones_inventario. Si el usuario dice "todos", manda ["todos"].',
+        description: 'No aplica en este sistema (el inventario no tiene NSE); no lo mandes.',
       },
       fecha_inicio: { type: 'string', description: 'Inicio del circuito, AAAA-MM-DD.' },
       fecha_fin: { type: 'string', description: 'Fin del circuito, AAAA-MM-DD.' },
@@ -1062,7 +1061,6 @@ const llenarCircuitoDemo: HerramientaChat = {
         !plaza ? 'plaza' : '',
         !formato ? 'formato' : '',
         !tipo ? 'tipo' : '',
-        !nseTodos && (!nse || !nse.length) ? 'NSE' : '',
         !fechaInicio || !fechaFin ? 'fechas' : '',
         caras === undefined && op !== 'CT' ? 'caras' : '',
         tarifa === undefined && op !== 'CT' ? 'tarifa' : '',
@@ -1251,13 +1249,9 @@ async function armarCircuitos(usuario: UsuarioMcp, lista: unknown, rango?: { des
     const nsePlaza: string[] = (Array.isArray(opciones.nse) ? opciones.nse : []).map(String);
     const nsePedido = Array.isArray(it.nse) ? it.nse.map((x: unknown) => String(x).trim()).filter(Boolean).slice(0, 10) : [];
     const todosNse = !nsePedido.length || nsePedido.some((x: string) => /^(todos|todas|all|cualquiera|cualquier|\*)$/i.test(x));
-    let nse = nsePlaza;
-    if (!todosNse) {
-      const hallados = nsePedido.map((x: string) => coincide(nsePlaza, x));
-      const malos = nsePedido.filter((_: string, k: number) => !hallados[k]);
-      if (malos.length) throw new ErrorDeUso(`${n}: NSE no disponible en ${pl.plaza}: ${malos.join(', ')}. Opciones: ${nsePlaza.join(', ')}.`);
-      nse = hallados as string[];
-    }
+    // Demo: sin NSE (el inventario no lo trae). Se ignora lo que pidan.
+    void todosNse;
+    const nse: string[] = nsePlaza;
 
     const caras = entero(it.caras, `${n}: caras`, 1, 100000) as number;
     if (caras === undefined) throw new ErrorDeUso(`${n}: faltan las caras.`);
@@ -1275,7 +1269,7 @@ async function armarCircuitos(usuario: UsuarioMcp, lista: unknown, rango?: { des
 
     // Inventario del formato en la plaza: de ahí sale la tarifa típica y lo que hay libre.
     const mismoFormato = (c: Fila) => normalizar(String(c.mueble || '')) === normalizar(formato);
-    const conNse = (c: Fila) => todosNse || nse.includes(String(c.nivel_socioeconomico || ''));
+    const conNse = (_c: Fila) => true; // Demo: sin NSE (el inventario no lo trae)
     const todas = (await consultarDisponibles(usuario, { estado, tipo })).filter(mismoFormato);
     if (!todas.length) avisos.push(`${n}: no hay caras de ${formato} ${tipo} en ${pl.plaza} en el inventario.`);
 
