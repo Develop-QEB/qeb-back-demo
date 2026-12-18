@@ -108,7 +108,8 @@ function numerarCircuitos(grupos: GrupoAudiencia[]): GrupoAudiencia[] {
     .sort((a, b) => (num.get(Number(a.clave)) ?? 1e9) - (num.get(Number(b.clave)) ?? 1e9))
     .map((g) => {
       const n = num.get(Number(g.clave));
-      return n ? { ...g, nombre: `Circuito ${n} · ${g.nombre}` } : g;
+      void n; // orden de creación, sin el texto "Circuito N"
+      return g;
     });
 }
 
