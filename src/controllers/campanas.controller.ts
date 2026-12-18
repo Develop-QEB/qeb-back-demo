@@ -22,6 +22,7 @@ import {
   getSapDatabaseDePropuesta
 } from '../services/autorizacion.service';
 import { AUTORIZACIONES_DIRECCION_HABILITADAS, AUTORIZACION_ELIMINACION_HABILITADA, PERIODOS_LIBRES } from '../config/demo';
+import { reservarSelecciones } from '../services/seleccion-circuito.service';
 import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, cambioTipoOperacion, resolverCalendarioReserva, anclarPeriodoCatorcena } from '../services/circuitos.service';
 import { aplicarHookRecepcion, aplicarHookInstalacion, registrarMovimiento } from '../services/almacenArtes.service';
 import { normalizaHoraHHMM } from '../utils/dateHelper';
@@ -13025,7 +13026,7 @@ export class CampanasController {
         flujo: data.flujo,
         bonificacion: bonifOvCmCr ? bonifOvCmCr.bonificacion : data.bonificacion,
         caras: bonifOvCmCr ? bonifOvCmCr.caras : data.caras,
-        nivel_socioeconomico: data.nivel_socioeconomico,
+        nivel_socioeconomico: data.nivel_socioeconomico || '', // Demo: sin NSE
         formato: data.formato,
         costo: data.costo,
         tarifa_publica: data.tarifa_publica,
@@ -13094,6 +13095,18 @@ export class CampanasController {
       */
 
       // Registrar nueva cara en historial
+      // Demo: disponibilidad al agregar el circuito (Autoseleccionar / Elegir en el
+      // mapa). En campaña lo elegido entra como vendido.
+      let seleccionCircuito: Awaited<ReturnType<typeof reservarSelecciones>>[number] | null = null;
+      const idsElegidos: number[] = Array.isArray(data?.inventario_ids)
+        ? (data.inventario_ids as unknown[]).map(Number).filter((n) => Number.isFinite(n) && n > 0)
+        : [];
+      if (idsElegidos.length > 0) {
+        const propSel = await prisma.propuesta.findUnique({ where: { id: cotizacion.id_propuesta }, select: { cliente_id: true } });
+        const r = await reservarSelecciones(cotizacion.id_propuesta, Number(propSel?.cliente_id) || 0, new Map([[cara.id, idsElegidos]]), { vendido: true });
+        seleccionCircuito = r[0] ?? null;
+      }
+
       const { registrarCaraNueva } = await import('../utils/historialCaras');
       await registrarCaraNueva(cotizacion.id_propuesta, 'campana', userName, cara.id);
 
@@ -13135,7 +13148,9 @@ export class CampanasController {
 
       res.json({
         success: true,
-        data: cara,
+        // Con selección, el circuito queda con las caras que sí se reservaron.
+        data: seleccionCircuito ? ((await prisma.solicitudCaras.findUnique({ where: { id: cara.id } })) ?? cara) : cara,
+        seleccion: seleccionCircuito,
         message: mensaje,
       });
     } catch (error) {

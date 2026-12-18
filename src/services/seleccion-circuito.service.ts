@@ -24,15 +24,41 @@ export async function reservarSelecciones(
   propuestaId: number,
   clienteId: number,
   selecciones: Map<number, number[]>,
+  opts: { vendido?: boolean } = {},
 ): Promise<ResultadoSeleccion[]> {
   const caras = await prisma.solicitudCaras.findMany({ where: { idquote: String(propuestaId) } });
-  const idsPropuesta = caras.map((c) => c.id);
+  // Solo se ignoran las reservas de los circuitos que se están eligiendo: las de los
+  // demás circuitos de la propuesta sí ocupan (al agregar a una propuesta existente).
+  const idsPropuesta = [...selecciones.keys()];
   const espaciosUsados = new Set<number>();
   const out: ResultadoSeleccion[] = [];
+  // Espacios que otros circuitos de esta propuesta ya tienen (cualquier estatus):
+  // no se repite la misma cara dentro de la propuesta en fechas que se enciman.
+  const otras = caras.filter((c) => !selecciones.has(c.id));
+  const ocupadosPorCara = new Map<number, Set<number>>();
+  if (otras.length > 0) {
+    const filas = await prisma.$queryRawUnsafe<{ inventario_id: number; solicitudCaras_id: number }[]>(
+      `SELECT inventario_id, solicitudCaras_id FROM reservas
+        WHERE deleted_at IS NULL AND solicitudCaras_id IN (${otras.map(() => '?').join(',')})`,
+      ...otras.map((c) => c.id),
+    );
+    for (const f of filas) {
+      const set = ocupadosPorCara.get(Number(f.solicitudCaras_id)) || new Set<number>();
+      set.add(Number(f.inventario_id));
+      ocupadosPorCara.set(Number(f.solicitudCaras_id), set);
+    }
+  }
+  const encima = (a: { inicio_periodo: Date | null; fin_periodo: Date | null }, b: { inicio_periodo: Date | null; fin_periodo: Date | null }) =>
+    !!a.inicio_periodo && !!a.fin_periodo && !!b.inicio_periodo && !!b.fin_periodo
+    && a.inicio_periodo <= b.fin_periodo && b.inicio_periodo <= a.fin_periodo;
 
   for (const [scId, pedidos] of selecciones) {
     const cara = caras.find((c) => c.id === scId);
     if (!cara || pedidos.length === 0) continue;
+    for (const o of otras) {
+      if (!encima(o, cara)) continue;
+      for (const e of ocupadosPorCara.get(o.id) || []) espaciosUsados.add(e);
+    }
     const libres = await disponiblesCara(cara as CaraRow, idsPropuesta);
     const porId = new Map<number, PiezaDisponible>(libres.map((p) => [p.id, p]));
     let reservadas = 0;
@@ -43,6 +69,7 @@ export async function reservarSelecciones(
       const r = await reservarPieza({
         propuestaId, clienteId, cara: cara as CaraRow, pieza,
         excludeCaraIds: idsPropuesta, espaciosUsados, tipoPeriodo: 'mensual',
+        vendido: opts.vendido,
       });
       if (r.ok) reservadas++; else noDisponibles.push(invId);
     }

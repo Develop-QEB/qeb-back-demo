@@ -16,6 +16,7 @@ import {
 } from '../services/autorizacion.service';
 import { AUTORIZACIONES_DIRECCION_HABILITADAS, PERIODOS_LIBRES } from '../config/demo';
 import { etiquetaEstatus } from '../utils/estatusLabels';
+import { reservarSelecciones } from '../services/seleccion-circuito.service';
 import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, cambioTipoOperacion, validarFechaEnPeriodoCara, resolverCalendarioReserva, anclarPeriodoCatorcena } from '../services/circuitos.service';
 import { getEspaciosBloqueados, createReservaConLock, venderReservasPropuestaConGuardian, VentaConflictoError, DesplazadaInfo, notificarReservasDesplazadas, ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL, esInventarioNoUtilizable, bloquearCircuitoPropuesta, desbloquearCircuitoPropuesta } from '../services/inventario-bloqueo.service';
 import { evaluarCompletadoSeguro, evaluarCompletadoPorReservasSeguro } from '../services/circuito-completado.service';
@@ -5657,6 +5658,18 @@ export class PropuestasController {
       }
       */
 
+      // Demo: disponibilidad al agregar el circuito (Autoseleccionar / Elegir en el
+      // mapa), igual que al crear la propuesta: se reservan las caras elegidas.
+      let seleccionCircuito: Awaited<ReturnType<typeof reservarSelecciones>>[number] | null = null;
+      const idsElegidos: number[] = Array.isArray(req.body?.inventario_ids)
+        ? (req.body.inventario_ids as unknown[]).map(Number).filter((n) => Number.isFinite(n) && n > 0)
+        : [];
+      if (idsElegidos.length > 0) {
+        const propSel = await prisma.propuesta.findUnique({ where: { id: parseInt(id) }, select: { cliente_id: true } });
+        const r = await reservarSelecciones(parseInt(id), Number(propSel?.cliente_id) || 0, new Map([[newCara.id, idsElegidos]]));
+        seleccionCircuito = r[0] ?? null;
+      }
+
       // Registrar nueva cara en historial
       const { registrarCaraNueva } = await import('../utils/historialCaras');
       await registrarCaraNueva(parseInt(id), 'propuesta', userName, newCara.id);
@@ -5717,7 +5730,9 @@ export class PropuestasController {
 
       res.json({
         success: true,
-        data: newCara,
+        // Con selección, el circuito queda con las caras que sí se reservaron.
+        data: seleccionCircuito ? ((await prisma.solicitudCaras.findUnique({ where: { id: newCara.id } })) ?? newCara) : newCara,
+        seleccion: seleccionCircuito,
         message: mensaje,
         autorizacion: {
           tienePendientes: autorizacion.tienePendientes,

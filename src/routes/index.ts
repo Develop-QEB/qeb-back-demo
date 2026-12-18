@@ -27,6 +27,7 @@ import capasMapaRoutes from './capas-mapa.routes';
 import almacenArtesRoutes from './almacenArtes.routes';
 import audienciaRoutes from './audiencia.routes';
 import odcTareasRoutes from './odc-tareas.routes';
+import qebiRoutes from './qebi.routes';
 
 import publicRoutes from './public.routes';
 
@@ -61,5 +62,6 @@ router.use('/capas-mapa', capasMapaRoutes);
 router.use('/almacen-artes', almacenArtesRoutes);
 router.use('/audiencia', audienciaRoutes);
 router.use('/odc-tareas', odcTareasRoutes);
+router.use('/qebi', qebiRoutes);
 
 export default router;
