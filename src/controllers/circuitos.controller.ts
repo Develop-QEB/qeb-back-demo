@@ -202,14 +202,15 @@ class CircuitosController {
       const placeholders = invIds.map(() => '?').join(',');
 
       // Reservas que solapan con el rango — via espacio_inventario.
-      // Digitales se EXCLUYEN del cálculo de conflictos: spots ilimitados,
-      // varias campañas pueden compartir la misma pantalla en el mismo período.
-      const conflictos = await prisma.$queryRawUnsafe<
-        { inventario_id: number; codigo_unico: string; fecha_inicio: Date; fecha_fin: Date; propuesta_id: number | null }[]
+      // Digital por slots: la pantalla solo choca si TODOS sus slots están
+      // ocupados en el rango (se filtra abajo).
+      const conflictosRaw = await prisma.$queryRawUnsafe<
+        { inventario_id: number; codigo_unico: string; fecha_inicio: Date; fecha_fin: Date; propuesta_id: number | null; espacio_id: number; tradicional_digital: string | null }[]
       >(
         `SELECT inv.id as inventario_id, inv.codigo_unico,
                 sc.inicio_periodo as fecha_inicio, sc.fin_periodo as fecha_fin,
-                CAST(sc.idquote AS UNSIGNED) as propuesta_id
+                CAST(sc.idquote AS UNSIGNED) as propuesta_id,
+                ei.id as espacio_id, inv.tradicional_digital
          FROM reservas r
          INNER JOIN espacio_inventario ei ON ei.id = r.inventario_id
          INNER JOIN inventarios inv ON inv.id = ei.inventario_id
@@ -218,12 +219,23 @@ class CircuitosController {
            AND r.deleted_at IS NULL
            AND r.estatus NOT IN ('eliminada', 'Eliminada', 'cancelado', 'Cancelado')
            AND NOT (sc.fin_periodo < ? OR sc.inicio_periodo > ?)
-           AND COALESCE(inv.tradicional_digital, 'Tradicional') <> 'Digital'
          ORDER BY inv.id, sc.inicio_periodo`,
         ...invIds,
         fecha_inicio,
         fecha_fin
       );
+      const slotsPorInv = new Map<number, number>();
+      (await prisma.espacio_inventario.groupBy({ by: ['inventario_id'], where: { inventario_id: { in: invIds } }, _count: { _all: true } }))
+        .forEach(g => slotsPorInv.set(g.inventario_id, g._count._all));
+      const ocupadosPorInv = new Map<number, Set<number>>();
+      for (const c of conflictosRaw) {
+        if (!ocupadosPorInv.has(c.inventario_id)) ocupadosPorInv.set(c.inventario_id, new Set());
+        ocupadosPorInv.get(c.inventario_id)!.add(Number(c.espacio_id));
+      }
+      const conflictos = conflictosRaw
+        .filter(c => c.tradicional_digital !== 'Digital'
+          || (ocupadosPorInv.get(c.inventario_id)?.size ?? 0) >= (slotsPorInv.get(c.inventario_id) ?? 1))
+        .map(({ espacio_id: _e, tradicional_digital: _t, ...c }) => c);
 
       res.json({
         success: true,

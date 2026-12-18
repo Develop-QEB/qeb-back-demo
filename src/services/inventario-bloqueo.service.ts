@@ -86,7 +86,8 @@ async function enviarCorreoDesplazamiento(
 //     la misma pieza; se resuelve al vender (pase a ventas / aprobar).
 //
 // Exenciones de ocupación (no bloquean el espacio tradicional):
-//   • Digital: spots ilimitados (se filtra por inventarios.tradicional_digital).
+//   • (Digital ya NO es exención en el demo: cada espacio_inventario es un slot
+//     de la pantalla y se ocupa igual que un espacio tradicional.)
 //   • IM- (impresión): es producción, no renta de la cara — usar
 //     articuloOcupaInventario().
 //
@@ -242,8 +243,8 @@ interface GetEspaciosBloqueadosArgs {
 
 /**
  * Devuelve el set de `espacio_inventario.id` que están bloqueados en el rango
- * de fechas dado, EXCLUYENDO los que corresponden a inventarios digitales
- * (los digitales tienen spots ilimitados — varias campañas comparten pantalla).
+ * de fechas dado. Digital incluido: cada espacio de una pantalla digital es un
+ * slot y se bloquea igual que un espacio tradicional.
  *
  * Solo cuenta reservas FIRMES (vendidas): las tentativas de propuesta
  * (Reservado/Bonificado) NO bloquean — varias propuestas pueden apartar la
@@ -280,26 +281,7 @@ export async function getEspaciosBloqueados(
     ...(excludeCaraIds || [])
   );
 
-  const espacioIdsExistentes = [...new Set(reservasExistentes.map(r => Number(r.inventario_id)))];
-  if (espacioIdsExistentes.length === 0) return new Set();
-
-  // Identificar cuáles de esos espacios corresponden a inventarios DIGITALES
-  // para excluirlos. Confiamos solo en `inventarios.tradicional_digital`:
-  // `total_espacios > 0` NO es un discriminador válido (tradicionales también
-  // tienen total_espacios=1).
-  const phDig = espacioIdsExistentes.map(() => '?').join(',');
-  const digitalRows = await client.$queryRawUnsafe<{ id: number }[]>(
-    `SELECT ei.id FROM espacio_inventario ei
-     JOIN inventarios i ON i.id = ei.inventario_id
-     WHERE ei.id IN (${phDig})
-       AND i.tradicional_digital = 'Digital'`,
-    ...espacioIdsExistentes
-  );
-  const digitalEspacioIds = new Set(digitalRows.map(r => Number(r.id)));
-
-  return new Set(
-    espacioIdsExistentes.filter(id => !digitalEspacioIds.has(id))
-  );
+  return new Set(reservasExistentes.map(r => Number(r.inventario_id)));
 }
 
 /**
@@ -314,7 +296,7 @@ export async function getEspaciosBloqueados(
  * sobre el mismo espacio. Después se re-chequea si alguien ya tomó el
  * espacio para el período pedido; si no, INSERT. Si sí, retorna OCCUPIED.
  *
- * Digital se considera infinito (no chequea conflicto).
+ * Digital también chequea conflicto: cada espacio es un slot de la pantalla.
  */
 export async function createReservaConLock(
   data: Prisma.reservasUncheckedCreateInput,
@@ -352,9 +334,7 @@ export async function createReservaConLock(
         throw new Error('INVENTARIO_BLOQUEADO');
       }
 
-      const isDigital = invRow[0]?.td === 'Digital';
-
-      if (!isDigital) {
+      {
         const excludeFilter = excludeCaraIds && excludeCaraIds.length > 0
           ? `AND rv.solicitudCaras_id NOT IN (${excludeCaraIds.map(() => '?').join(',')})`
           : '';
@@ -454,7 +434,8 @@ export async function createReservaConLock(
 // en la misma catorcena.
 //
 // Gana quien flipa primero: el FOR UPDATE serializa aprobaciones simultáneas.
-// Digital (spots ilimitados) e IM (impresión, no ocupa) se flipan sin chequear.
+// IM (impresión, no ocupa) se flipa sin chequear. Digital sí: cada slot se
+// vende una sola vez en el periodo.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface ConflictoVenta {
@@ -552,7 +533,7 @@ export async function venderReservasPropuestaConGuardian(
     // Bonificado y Bonificado Bloqueado → Vendido bonificado; el resto → Vendido.
     if (t.estatus === 'Bonificado' || t.estatus === 'Bonificado Bloqueado') idsVendidoBon.push(t.reserva_id);
     else idsVendido.push(t.reserva_id);
-    if (!Number(t.es_digital) && !Number(t.es_im)) ocupaEspacios.add(t.espacio_id);
+    if (!Number(t.es_im)) ocupaEspacios.add(t.espacio_id);
   }
 
   const desplazadas: DesplazadaInfo[] = [];

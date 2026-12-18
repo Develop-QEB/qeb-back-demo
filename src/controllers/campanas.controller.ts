@@ -11797,7 +11797,7 @@ export class CampanasController {
           sc.fin_periodo,
           CASE
             WHEN i.estatus IN (${ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL}) THEN 0
-            WHEN i.tradicional_digital = 'Digital' THEN 1
+            -- Digital por slots: el slot se ocupa igual que un espacio tradicional.
             WHEN EXISTS (
               SELECT 1 FROM reservas r2
                 INNER JOIN solicitudCaras sc2 ON sc2.id = r2.solicitudCaras_id
