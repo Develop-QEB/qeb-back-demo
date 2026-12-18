@@ -61,6 +61,17 @@ import {
 } from '../services/desposteo.service';
 import { onFinalizarTareaSeguimiento } from '../services/pruebasColor.service';
 import { computePosteoStats } from '../services/posteo-stats.service';
+import { TIPOS_TAREA_ODC, esTareaOdc } from '../constants/notificaciones';
+import {
+  cambiarEstatusTareaOdc,
+  crearTareasOdc,
+  quitarFacturadasSinReservas,
+  siguienteNumeroOdc,
+  sincronizarOdcCampania,
+  validarConfigTareaOdc,
+  OdcError,
+  type ConfigTareaOdc,
+} from '../services/odc-tareas.service';
 import { recalcularPresupuestoSolicitud, recalcularPresupuestoMultiple } from '../services/solicitud-presupuesto.service';
 
 // Candado APS ↔ autorización de Direcciones. Devuelve null si la cara está
@@ -4457,6 +4468,16 @@ export class CampanasController {
 
       let totalAffected = 0;
 
+      // ODC que tocan estas reservas, para poner al día lo facturado y sus tareas.
+      const filtrosOdc: Prisma.Sql[] = [];
+      if (rIds.length > 0) {
+        filtrosOdc.push(Prisma.sql`id IN (${Prisma.join(rIds)})`);
+        filtrosOdc.push(Prisma.sql`grupo_completo_id IN (SELECT g.grupo_completo_id FROM reservas g WHERE g.id IN (${Prisma.join(rIds)}) AND g.grupo_completo_id IS NOT NULL)`);
+      }
+      if (scIds.length > 0) filtrosOdc.push(Prisma.sql`solicitudCaras_id IN (${Prisma.join(scIds)})`);
+      const odcAfectadas = (await prisma.$queryRaw<{ APS: number }[]>`
+        SELECT DISTINCT APS FROM reservas WHERE APS > 0 AND (${Prisma.join(filtrosOdc, ' OR ')})`).map(r => Number(r.APS));
+
       // Reservas normales (por id) + su grupo_completo.
       if (rIds.length > 0) {
         const placeholders = rIds.map(() => '?').join(',');
@@ -4487,6 +4508,15 @@ export class CampanasController {
         totalAffected += Number(affSc) || 0;
       }
       console.log('removeAPS - filas afectadas:', totalAffected);
+
+      // Best-effort: las reservas ya quedaron sin ODC; un fallo aquí no debe
+      // reportarse como si no se hubiera quitado.
+      if (campanaId && odcAfectadas.length > 0) {
+        await sincronizarOdcCampania(campanaId, { id: userId || 0, nombre: userName })
+          .catch(e => console.error('removeAPS - no se actualizaron las tareas de ODC:', e));
+        await quitarFacturadasSinReservas(campanaId, odcAfectadas)
+          .catch(e => console.error('removeAPS - no se actualizó lo facturado:', e));
+      }
 
       // Crear notificaciones para usuarios involucrados
       if (campanaId) {
@@ -6951,6 +6981,7 @@ export class CampanasController {
             AND tr.estatus != 'Atendido'
             AND tr.estatus != 'Pendiente'
             AND tr.estatus != 'Notificación nueva'
+            AND COALESCE(tr.tipo, '') NOT IN (${Prisma.join(TIPOS_TAREA_ODC)})
             AND (rsv.tarea IS NULL OR rsv.tarea != 'Aprobado')
             AND (rsv2.tarea IS NULL OR rsv2.tarea != 'Aprobado')
             ${estatus ? Prisma.sql`AND tr.estatus = ${estatus}` : Prisma.empty}
@@ -6997,7 +7028,8 @@ export class CampanasController {
       // Query simple para todas las tareas
       const where: Record<string, unknown> = {
         campania_id: campanaId,
-        tipo: { not: 'Notificación' },
+        // Las de ODC se atienden en Mis Tareas, no en el gestor de artes.
+        tipo: { notIn: ['Notificación', ...TIPOS_TAREA_ODC] },
       };
 
       if (estatus) {
@@ -7843,11 +7875,16 @@ export class CampanasController {
         },
       });
 
+      const esOdc = esTareaOdc(tareaPrevia?.tipo);
+      if (esOdc && estatus !== undefined) {
+        await cambiarEstatusTareaOdc(parseInt(tareaId), estatus, { id: userId || 0, nombre: userName, rol: req.user?.rol });
+      }
+
       const updateData: Record<string, unknown> = {};
       if (titulo !== undefined) updateData.titulo = titulo;
       if (descripcion !== undefined) updateData.descripcion = descripcion;
-      if (tipo !== undefined) updateData.tipo = tipo;
-      if (estatus !== undefined) updateData.estatus = estatus;
+      if (tipo !== undefined && !esOdc) updateData.tipo = tipo;
+      if (estatus !== undefined && !esOdc) updateData.estatus = estatus;
       if (fecha_fin !== undefined) updateData.fecha_fin = new Date(fecha_fin);
       if (asignado !== undefined) updateData.asignado = asignado;
       if (id_asignado !== undefined) updateData.id_asignado = id_asignado;
@@ -8624,7 +8661,7 @@ export class CampanasController {
     } catch (error) {
       console.error('Error en updateTarea:', error);
       const message = error instanceof Error ? error.message : 'Error al actualizar tarea';
-      res.status(500).json({
+      res.status(error instanceof OdcError ? error.status : 500).json({
         success: false,
         error: message,
       });
@@ -8894,6 +8931,11 @@ export class CampanasController {
           success: false,
           error: 'Tarea no encontrada',
         });
+        return;
+      }
+
+      if (esTareaOdc(tarea.tipo)) {
+        res.status(409).json({ success: false, error: 'Las tareas de ODC no se eliminan: cancela la ODC desde la campaña' });
         return;
       }
 
@@ -9420,7 +9462,8 @@ export class CampanasController {
       // el botón POST a SAP quede deshabilitado en el front (y se pueda
       // "Cancelar POST" → que en realidad llama a cancelPrefactura y devuelve
       // las reservas a Sin APS).
-      const { inventarioIds, campanaId, solicitudCarasIds, rsvIds, prefactura } = req.body;
+      // `tarea`: configuración de la tarea de facturación (ventana "Crear ODC").
+      const { inventarioIds, campanaId, solicitudCarasIds, rsvIds, prefactura, tarea: tareaInput } = req.body;
       const userId = req.user?.userId || 0;
       const userName = req.user?.nombre || 'Usuario';
 
@@ -9440,6 +9483,8 @@ export class CampanasController {
         res.status(400).json({ success: false, error: 'Se requiere campanaId' });
         return;
       }
+
+      const configTarea: ConfigTareaOdc | null = tareaInput ? await validarConfigTareaOdc(tareaInput) : null;
 
       console.log('assignAPS - inventarioIds recibidos:', inventarioIds, '| solicitudCarasIds:', solicitudCarasIds);
 
@@ -9536,10 +9581,7 @@ export class CampanasController {
       }
 
       // Paso 1: Obtener el siguiente número APS
-      const maxAPSResult = await prisma.$queryRaw<{ maxAPS: bigint | null }[]>`
-        SELECT IFNULL(MAX(CAST(APS AS UNSIGNED)), 0) as maxAPS FROM reservas
-      `;
-      const newAPS = Number(maxAPSResult[0]?.maxAPS || 0) + 1;
+      const newAPS = await siguienteNumeroOdc(parseInt(campanaId));
       console.log('assignAPS - nueva ODC:', newAPS, '| scIds campaña:', scIdsForCampaign.length);
 
       // Paso 2 y 3: Procesar artículos con inventario (flujo normal)
@@ -9670,6 +9712,21 @@ export class CampanasController {
 
       const totalItems = (hasInventario ? inventarioIds.length : 0) + (hasIM ? solicitudCarasIds.length : 0);
 
+      // Paso 4: tareas de facturación y seguimiento. Si fallan se deshace la ODC:
+      // no debe quedar una ODC sin la tarea que la factura.
+      let tareasOdc: Awaited<ReturnType<typeof crearTareasOdc>> | null = null;
+      if (configTarea) {
+        try {
+          tareasOdc = await crearTareasOdc(parseInt(campanaId), newAPS, configTarea, { id: userId, nombre: userName });
+        } catch (e) {
+          await prisma.$executeRawUnsafe(
+            `UPDATE reservas SET APS = NULL WHERE APS = ? AND solicitudCaras_id IN (${scPlaceholders})`,
+            newAPS, ...scIdsForCampaign
+          );
+          throw e;
+        }
+      }
+
       // Paso 5: Crear notificaciones para los involucrados
       let campana = null;
       let propuesta = null;
@@ -9769,12 +9826,13 @@ export class CampanasController {
         data: {
           aps: newAPS,
           message: `ODC ${newAPS} asignada correctamente`,
+          ...(tareasOdc ?? {}),
         },
       });
     } catch (error) {
       console.error('Error en assignAPS:', error);
       const message = error instanceof Error ? error.message : 'Error al asignar ODC';
-      res.status(500).json({
+      res.status(error instanceof OdcError ? error.status : 500).json({
         success: false,
         error: message,
       });

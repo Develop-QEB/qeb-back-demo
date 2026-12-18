@@ -25,6 +25,16 @@ export interface CatalogoItem {
   email?: boolean;
 }
 
+// Tareas por ODC (ver services/odc-tareas.service.ts).
+export const TIPO_TAREA_ODC = 'Facturación ODC';
+export const TIPO_SEGUIMIENTO_ODC = 'Seguimiento ODC';
+// Estatus del seguimiento cuando la ODC ya se resolvió: sigue abierto hasta que
+// su dueño lo finaliza.
+export const ESTATUS_ODC_COMPLETADA = 'ODC completada';
+export const ESTATUS_ODC_CANCELADA = 'ODC cancelada';
+export const TIPOS_TAREA_ODC = [TIPO_TAREA_ODC, TIPO_SEGUIMIENTO_ODC];
+export const esTareaOdc = (tipo?: string | null): boolean => !!tipo && TIPOS_TAREA_ODC.includes(tipo);
+
 /** Categorías de notificaciones (tipo='Notificación'). Solo las que se usan. */
 export const CATEGORIAS_NOTIFICACION: CatalogoItem[] = [
   { clave: 'cambio_estatus', label: 'Cambios de estado' },
@@ -54,6 +64,7 @@ export const TIPOS_TAREA: CatalogoItem[] = [
   { clave: 'Recepción', label: 'Recepción', email: false },
   { clave: 'Producción', label: 'Producción', email: false },
   { clave: 'Seguimiento', label: 'Seguimiento' },
+  { clave: TIPO_TAREA_ODC, label: 'Facturación de ODC', email: false },
   // Akary 2026-11-17: habilitar canal correo para que el toggle aparezca en
   // PreferenciasNotificacionesCard y el scanner enviarRecordatoriosActividadComercial
   // pueda disparar email cuando el usuario no lo haya deshabilitado.

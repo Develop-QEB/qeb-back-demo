@@ -26,6 +26,7 @@ import desposteoRoutes from './desposteo.routes';
 import capasMapaRoutes from './capas-mapa.routes';
 import almacenArtesRoutes from './almacenArtes.routes';
 import audienciaRoutes from './audiencia.routes';
+import odcTareasRoutes from './odc-tareas.routes';
 
 import publicRoutes from './public.routes';
 
@@ -59,5 +60,6 @@ router.use('/desposteo', desposteoRoutes);
 router.use('/capas-mapa', capasMapaRoutes);
 router.use('/almacen-artes', almacenArtesRoutes);
 router.use('/audiencia', audienciaRoutes);
+router.use('/odc-tareas', odcTareasRoutes);
 
 export default router;
