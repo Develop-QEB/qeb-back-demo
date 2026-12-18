@@ -87,6 +87,31 @@ export interface EntradaCara {
   circuito?: string | null;
 }
 
+const PREFIJOS_OPERACION: Record<string, string> = {
+  RT: 'Renta', CT: 'Cortesía', IN: 'Intercambio', IM: 'Impresión', ES: 'Producción activación', BF: 'Bonificación',
+};
+/** "RT-PARABUS" → "Renta · PARABUS" (mismo texto que en pantalla). */
+function operacionLegible(codigo: unknown): string {
+  const code = String(codigo ?? '').trim();
+  if (!code) return '';
+  const g = code.indexOf('-');
+  const nombre = PREFIJOS_OPERACION[(g > 0 ? code.slice(0, g) : code).toUpperCase()];
+  if (!nombre) return code;
+  return g > 0 ? `${nombre} · ${code.slice(g + 1)}` : nombre;
+}
+
+/** Demo: "Circuito N · ..." en orden de creación (como en la propuesta), uno por circuito. */
+function numerarCircuitos(grupos: GrupoAudiencia[]): GrupoAudiencia[] {
+  const ids = grupos.map((g) => Number(g.clave)).filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
+  const num = new Map(ids.map((id, i) => [id, i + 1]));
+  return [...grupos]
+    .sort((a, b) => (num.get(Number(a.clave)) ?? 1e9) - (num.get(Number(b.clave)) ?? 1e9))
+    .map((g) => {
+      const n = num.get(Number(g.clave));
+      return n ? { ...g, nombre: `Circuito ${n} · ${g.nombre}` } : g;
+    });
+}
+
 export interface GrupoAudiencia {
   clave: string;
   nombre: string;
@@ -359,7 +384,7 @@ export async function calcularAudiencia(entradas: EntradaCara[], cfgIn?: ConfigA
     total,
     por_plaza: agrupar(conInv, (l) => [l.inv!.plaza || 'Sin plaza', l.inv!.plaza || 'Sin plaza'], cfg, carasUbic),
     por_circuito: lineas.some((l) => l.e.circuito_id != null)
-      ? agrupar(conInv, (l) => [String(l.e.circuito_id ?? 'sin'), l.e.circuito || (l.e.circuito_id ? `Circuito ${l.e.circuito_id}` : 'Sin circuito')], cfg, carasUbic)
+      ? numerarCircuitos(agrupar(conInv, (l) => [String(l.e.circuito_id ?? 'sin'), l.e.circuito || (l.e.circuito_id ? `Circuito ${l.e.circuito_id}` : 'Sin circuito')], cfg, carasUbic))
       : [],
     por_formato: agrupar(conInv, (l) => [(l.inv!.mueble || 'Sin formato').toUpperCase(), (l.inv!.mueble || 'Sin formato').toUpperCase()], cfg, carasUbic),
     por_tipo: agrupar(conInv, (l) => {
@@ -399,7 +424,7 @@ async function entradasDePropuesta(propuestaId: number, soloVendido: boolean): P
     hora_inicio: (r.hora_inicio as string) ?? null,
     hora_fin: (r.hora_fin as string) ?? null,
     circuito_id: Number(r.cara_id),
-    circuito: [r.articulo, r.formato, r.estados].filter(Boolean).join(' · ') || `Circuito ${r.cara_id}`,
+    circuito: [r.formato, operacionLegible(r.articulo), r.estados].filter(Boolean).join(' · ') || `Circuito ${r.cara_id}`,
   }));
 }
 
