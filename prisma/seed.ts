@@ -35,6 +35,30 @@ const DEMO_USERS = [
     puesto: 'Asesor Comercial',
     user_role: 'Asesor Comercial',
   },
+  // Jos 2026-12-18 (Asana 1221569063086516): sin usuarios de Diseño el back no
+  // crea la tarea de Revisión de artes (pruebas de color / Revisión Anticipada)
+  // y sin Operaciones no se pueden asignar instalación ni testigos en el gestor.
+  {
+    nombre: 'Coordinación de Diseño Demo',
+    correo_electronico: 'coordinacion@qeb-demo.mx',
+    area: 'Diseño',
+    puesto: 'Coordinador de Diseño',
+    user_role: 'Coordinador de Diseño',
+  },
+  {
+    nombre: 'Diseñador Demo',
+    correo_electronico: 'diseno@qeb-demo.mx',
+    area: 'Diseño',
+    puesto: 'Diseñador',
+    user_role: 'Diseñadores',
+  },
+  {
+    nombre: 'Operaciones Demo',
+    correo_electronico: 'operaciones@qeb-demo.mx',
+    area: 'Operaciones',
+    puesto: 'Jefe de Operaciones Digital',
+    user_role: 'Jefe de Operaciones Digital',
+  },
 ];
 
 async function main() {
