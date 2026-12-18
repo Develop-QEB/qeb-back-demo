@@ -5,6 +5,12 @@ const getSpacesEndpoint = (): string => process.env.SPACES_ENDPOINT || `https://
 
 const getSpacesBucket = (): string => process.env.SPACES_BUCKET || '';
 
+// Jos 2026-12-18 (Asana 1221569063086516, QEB Demo): prefijo opcional para que
+// los archivos que sube el demo queden aparte cuando comparte bucket con otro
+// ambiente (SPACES_PREFIX=demo -> demo/artes/..., demo/testigos/...). Sin la
+// variable las llaves quedan igual que siempre (artes/..., testigos/...).
+const getSpacesPrefix = (): string => (process.env.SPACES_PREFIX || '').trim().replace(/^\/+|\/+$/g, '');
+
 const getSpacesPublicBaseUrl = (): string => {
   if (process.env.SPACES_PUBLIC_BASE_URL) {
     return process.env.SPACES_PUBLIC_BASE_URL.replace(/\/$/, '');
@@ -87,7 +93,8 @@ export async function uploadBufferToSpaces(
   const bucket = getSpacesBucket();
   const sanitized = sanitizeFilename(options.originalName);
   const random = Math.random().toString(36).slice(2, 10);
-  const key = `${options.folder}/${Date.now()}-${random}-${sanitized}`;
+  const prefix = getSpacesPrefix();
+  const key = `${prefix ? `${prefix}/` : ''}${options.folder}/${Date.now()}-${random}-${sanitized}`;
 
   const command = new PutObjectCommand({
     Bucket: bucket,
