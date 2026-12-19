@@ -471,10 +471,6 @@ export async function calcularAudienciaRegistro(tipo: TipoRegistro, id: number):
 
 // ─── Dashboard de inventarios ─────────────────────────────────────────────────
 
-export interface FiltrosDashboardAudiencia {
-  estados: string[]; ciudades: string[]; formatos: string[]; nses: string[]; tipos: string[];
-}
-
 export interface RankingUbicacion {
   ubicacion: string;
   plaza: string | null;
@@ -489,31 +485,17 @@ export interface RankingUbicacion {
  * Audiencia del inventario para el dashboard: las cifras del operador en su
  * periodo base (sin prorrateo: no hay reserva), con el mismo servicio único.
  * Cobertura = caras con dato / caras totales. Ranking por ubicación.
+ *
+ * `ids` = las piezas que entran con los filtros del dashboard (plaza, formato,
+ * tipo, periodo y estatus: disponible, reservado, vendido...), las mismas que
+ * lista Inventario Detallado (DashboardController.inventarioIdsFiltrados). El
+ * periodo decide QUÉ inventario entra; la cifra sigue siendo la del periodo base.
  */
-export async function audienciaDashboard(f: FiltrosDashboardAudiencia): Promise<ResultadoAudiencia & { ranking: RankingUbicacion[] }> {
-  const where: string[] = [];
-  const params: unknown[] = [];
-  const en = (col: string, vals: string[]) => {
-    if (!vals.length) return;
-    where.push(`${col} IN (${vals.map(() => '?').join(',')})`);
-    params.push(...vals);
-  };
-  en('estado', f.estados);
-  en('plaza', f.ciudades);
-  en('nivel_socioeconomico', f.nses);
-  en('tradicional_digital', f.tipos);
-  if (f.formatos.length) {
-    const ph = f.formatos.map(() => '?').join(',');
-    where.push(`(mueble IN (${ph}) OR tipo_de_mueble IN (${ph}))`);
-    params.push(...f.formatos, ...f.formatos);
-  }
-  const rows = await prisma.$queryRawUnsafe<Array<{ id: number }>>(
-    `SELECT id FROM inventarios ${where.length ? `WHERE ${where.join(' AND ')}` : ''}`, ...params,
-  );
-  const r = await calcularAudiencia(rows.map((x) => ({ inventario_id: Number(x.id) })));
+export async function audienciaDashboard(ids: number[]): Promise<ResultadoAudiencia & { ranking: RankingUbicacion[] }> {
+  const r = await calcularAudiencia(ids.map((id) => ({ inventario_id: id })));
 
   // Ranking por ubicación: la cara "contada" lleva la cifra de su ubicación.
-  const inv = await cargarInventario(rows.map((x) => Number(x.id)));
+  const inv = await cargarInventario(ids);
   const porUbic = new Map<string, RankingUbicacion>();
   for (const c of r.por_cara) {
     const i = inv.get(c.inventario_id);

@@ -77,7 +77,7 @@ export type InventoryDetailResult = {
   allCoords: Array<{ id: number; lat: number; lng: number; plaza: string | null; estatus: string }>;
 };
 
-function parseInventoryDetailParams(req: AuthRequest): InventoryDetailParams {
+export function parseInventoryDetailParams(req: AuthRequest): InventoryDetailParams {
   const {
     catorcena_id,
     fecha_inicio,
@@ -1230,7 +1230,24 @@ export class DashboardController {
   // los ~50 items de la pagina, y computa byPlaza/allCoords/total en Node
   // desde un scan lean (5 columnas) del set filtrado — para preservar la
   // logica de "primer lat/lng no cero por plaza" byte-a-byte con el legacy.
-  async computeInventoryDetailSql(params: InventoryDetailParams): Promise<InventoryDetailResult> {
+  /**
+   * Ids de las piezas que entran con los filtros del dashboard (plaza, formato,
+   * tipo, periodo y estatus efectivo): el mismo conjunto que lista Inventario
+   * Detallado. Lo usa la audiencia del inventario para responder a los filtros.
+   */
+  async inventarioIdsFiltrados(params: InventoryDetailParams): Promise<number[]> {
+    const q = await this.construirFiltroInventario(params);
+    const rows = await prisma.$queryRawUnsafe<{ id: number }[]>(
+      `SELECT DISTINCT t.id FROM (${q.filteredSubquery}) t WHERE 1=1 ${q.effEstatusFilterClause}`,
+      ...q.colFilterVals,
+      ...q.effEstatusFilterVals,
+    );
+    return rows.map(r => Number(r.id));
+  }
+
+  // Subquery del set filtrado (una fila por pieza, o por pieza+cliente en
+  // 'Reservado') con su estatus efectivo. Compartida por el detalle y la audiencia.
+  private async construirFiltroInventario(params: InventoryDetailParams) {
     const calendarioClause = await resolveCalendarioClauseSql(params);
 
     // Filtros de columna con placeholders parametrizados (no interpolamos strings de query).
@@ -1372,6 +1389,13 @@ export class DashboardController {
     // entre el CASE pair_estatus (COERCIBLE) y los parámetros del IN.
     const effEstatusFilterClause = perPairMode ? '' : estatusFilterClause;
     const effEstatusFilterVals = perPairMode ? [] : estatusFilterVals;
+
+    return { calendarioClause, perPairMode, filteredSubquery, colFilterVals, effEstatusFilterClause, effEstatusFilterVals };
+  }
+
+  async computeInventoryDetailSql(params: InventoryDetailParams): Promise<InventoryDetailResult> {
+    const { calendarioClause, perPairMode, filteredSubquery, colFilterVals, effEstatusFilterClause, effEstatusFilterVals } =
+      await this.construirFiltroInventario(params);
 
     // Q_items: filas de la página con todos los campos de display. En perPairMode
     // hay varias filas por pieza (una por cliente) → desempate por top_cliente_id.

@@ -995,6 +995,9 @@ Usa SIEMPRE estos nombres cuando hables de estatus. Ignora los nombres descripti
 
 Lista maestra de tipos de tarea que pueden aparecer en Notificaciones. Para cada una: quien la recibe y quien la resuelve.
 
+- Facturación ODC: la reciben las personas de facturacion elegidas al crear la ODC en el detalle de la campaña. Trae el resumen para facturar (cliente, campaña, circuitos por periodo con caras, tarifa, descuento, importe e inventarios). Al finalizarla la ODC cuenta como Facturada; si la ODC se quita de la campaña queda en "Cancelado".
+- Seguimiento ODC: la recibe quien creo la ODC. Pasa a "ODC completada" cuando facturacion finaliza su tarea, o a "ODC cancelada" si la ODC se quita; solo entonces se puede finalizar. Comparte comentarios con la tarea de Facturación ODC.
+
 AUTORIZACIONES COMERCIALES (Direccion):
 - Autorizacion DG — crea el flujo cuando una cara requiere revision del Director General. Resuelve: Director General.
 - Autorizacion DCM — complementaria. Si DG y DCM pendientes a la vez, cascada escala a DG. Resuelve: Director Comercial.

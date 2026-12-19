@@ -1130,6 +1130,9 @@ const GLOSARIO_TAREAS = {
   estatus_de_tarea: {
     Pendiente: 'Creada y sin atender.',
     Atendido: 'La persona asignada ya la atendió o resolvió.',
+    Cancelado: 'La tarea ya no aplica. En una "Facturación ODC" significa que la ODC se quitó de la campaña.',
+    'ODC completada': 'Solo en "Seguimiento ODC": la ODC ya se facturó y el seguimiento se puede finalizar.',
+    'ODC cancelada': 'Solo en "Seguimiento ODC": la ODC se quitó de la campaña; el seguimiento se puede finalizar.',
     Aprobada:
       'NO es una aprobación de la tarea. Cuando una propuesta se aprueba y pasa a campaña, el sistema marca así TODAS las tareas de esa propuesta ' +
       '(las cierra de golpe). Por eso repite el estatus del flujo comercial.',
@@ -1169,6 +1172,14 @@ const GLOSARIO_TAREAS = {
     'Filtro Autorización Eliminación': 'El Gerente Comercial valida la eliminación de un circuito de campaña.',
     'Autorización Eliminación': 'Dirección autoriza o rechaza eliminar un circuito de campaña.',
     'Rechazo Eliminación': 'AVISO: se rechazó la eliminación del circuito.',
+    'Facturación ODC':
+      'Para Facturación (las personas que eligió quien creó la ODC). Nace al crear una ODC en el detalle de la campaña y trae lo necesario para ' +
+      'facturarla: cliente, campaña y circuitos por periodo con caras, tarifa, descuento, importe e inventarios. Al finalizarla ("Atendido") la ODC ' +
+      'cuenta como Facturada; reabrirla quita el facturado. Queda en "Cancelado" si la ODC se quita de la campaña. Responsable: quien creó la ODC.',
+    'Seguimiento ODC':
+      'Para quien creó la ODC: seguimiento de su facturación. Sigue "Pendiente" mientras la ODC no se factura; pasa a "ODC completada" cuando ' +
+      'Facturación finaliza su tarea, o a "ODC cancelada" si la ODC se quita. Solo entonces su dueño puede finalizarla. Comparte comentarios con ' +
+      'la tarea "Facturación ODC" de la misma ODC.',
     'Filtro Desposteo': 'El Gerente Comercial filtra una solicitud de desposteo (cancelar una ODC).',
     'Autorización Desposteo': 'Facturación autoriza el desposteo antes de que TI lo ejecute.',
     'Revisión de artes': 'El analista la crea y Diseño la resuelve: aprobar o rechazar los artes.',

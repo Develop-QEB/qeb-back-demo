@@ -6,6 +6,8 @@ import {
   setMostrarAudienciaPropuesta, EntradaCara, TipoRegistro, PeriodoBase, TratamientoUbicacion,
 } from '../services/audiencia.service';
 import { getConfigPorToken } from '../services/disponibilidad.service';
+import { dashboardController, parseInventoryDetailParams } from './dashboard.controller';
+import { cache, CACHE_TTL } from '../utils/cache';
 
 const MAX_CARAS = 5000;
 const TIPOS: TipoRegistro[] = ['solicitud', 'propuesta', 'campania'];
@@ -56,13 +58,20 @@ export const audienciaController = {
     }
   },
 
-  /** GET /audiencia/dashboard — audiencia del inventario (filtros del dashboard). */
+  /**
+   * GET /audiencia/dashboard — audiencia del inventario con TODOS los filtros del
+   * dashboard (plaza, formato, tipo, periodo y estatus), igual que Inventario
+   * Detallado: mismos parámetros y mismo conjunto de piezas.
+   */
   async dashboard(req: AuthRequest, res: Response): Promise<void> {
     try {
-      const data = await audienciaDashboard({
-        estados: multi(req.query.estado), ciudades: multi(req.query.ciudad), formatos: multi(req.query.formato),
-        nses: multi(req.query.nse), tipos: multi(req.query.tipo),
-      });
+      // Paginación y coordenadas no cambian el conjunto: fuera de la llave del caché.
+      const params = { ...parseInventoryDetailParams(req), pageNum: 1, limitNum: 0, skip: 0, wantCoords: false, inventarioId: null };
+      const data = await cache.getOrSet(
+        `dashboard:audiencia:${JSON.stringify(params)}`,
+        async () => audienciaDashboard(await dashboardController.inventarioIdsFiltrados(params)),
+        CACHE_TTL.INVENTORY_DETAIL,
+      );
       res.json({ success: true, data });
     } catch (e) {
       console.error('[audiencia] dashboard', e);

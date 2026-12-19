@@ -90,7 +90,7 @@ export const herramientasPrellenado: HerramientaMcp[] = !QEBOOH_PRELLENADO_SOLIC
           const n = datos.circuitos?.length || 0;
           return {
             ...(resultado as Record<string, unknown>),
-            enlace: `${APP_URL}${esDisp ? '/propuestas' : '/solicitudes'}?prefill=${id}`,
+            enlace: `${APP_URL}/propuestas?prefill=${id}`,
             instruccion:
               `Dale al usuario el enlace de "enlace" tal cual, como link con el texto "Abrir ${que} prellenada". Al abrirlo en QEB con su sesión ` +
               'se abre el formulario en el paso de circuitos' +
